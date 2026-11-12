@@ -83,6 +83,30 @@ describe('the Bounty rule, settings', () => {
 		});
 	});
 
+	test('a slot in a reserved-slot group names the group; a rule with no reward names none', () => {
+		expect(validateBounty({ scope: 'group', groupId: ' g-1 ' })).toMatchObject({
+			reward: 'slot',
+			scope: 'group',
+			groupId: 'g-1'
+		});
+		for (const groupId of [undefined, null, '', 7, { id: 'g' }])
+			expect(() => validateBounty({ scope: 'group', groupId })).toThrow(
+				'Choose the reserved-slot group'
+			);
+		for (const scope of ['server', 'org'])
+			expect(validateBounty({ scope, groupId: 'g-1' })).not.toHaveProperty('groupId');
+		const plain = validateBounty({ reward: 'none', scope: 'group', groupId: 'g-1' });
+		expect(plain.scope).toBe('server');
+		expect(plain).not.toHaveProperty('groupId');
+		// the saved bounty is kept under the settings: a rule pointed at another group starts over
+		const at = { updatedAt: new Date(5000) };
+		expect(
+			bountyVersion({ ...at, config: validateBounty({ scope: 'group', groupId: 'g-1' }) })
+		).not.toBe(
+			bountyVersion({ ...at, config: validateBounty({ scope: 'group', groupId: 'g-2' }) })
+		);
+	});
+
 	test('the reward in words', () => {
 		expect(rewardWords({ reward: 'slot', slotDays: 1 })).toBe('a reserved slot for 1 day');
 		expect(rewardWords({ reward: 'slot', slotDays: 3 })).toBe('a reserved slot for 3 days');

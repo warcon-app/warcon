@@ -545,6 +545,9 @@ describe.skipIf(!hasTestDb)('access', () => {
 				['name_change', { action: 'kick' }, 'players.kick'],
 				['seed_reward', { minutes: 60, scope: 'server' }, 'slots.manage'],
 				['seed_reward', { minutes: 60, scope: 'org' }, 'lists.reserve'],
+				// a slot in a reserved-slot group is the organisation's too (past the check, the group
+				// itself is looked for: reward-groups.test.ts)
+				['seed_reward', { minutes: 60, scope: 'group', groupId: 'no-such-group' }, 'lists.reserve'],
 				['bounty', { reward: 'none' }, 'chat.send'],
 				['rotation_shuffle', { maps: ['Europe', 'Kavkazi'] }, 'config.apply'],
 				['live_name', { base: 'Demo Clan #1' }, 'config.apply'],
@@ -691,7 +694,14 @@ describe.skipIf(!hasTestDb)('access', () => {
 					.set({ capabilities: ['server.view', 'automation.manage', ...caps] })
 					.where(eq(orgRoles.id, w.roles.viewer));
 			const routes = ['POST api/servers/[id]/triggers', 'POST api/servers/[id]/triggers/dry-run'];
-			const slot = (scope: string) => ({ kind: 'bounty', config: { reward: 'slot', scope } });
+			const slot = (scope: string) => ({
+				kind: 'bounty',
+				config: {
+					reward: 'slot',
+					scope,
+					...(scope === 'group' ? { groupId: 'no-such-group' } : {})
+				}
+			});
 			// nobody outside the server reaches the rule at all, with or without a reward
 			for (const [who, status] of [
 				['anon', 401],
@@ -715,7 +725,11 @@ describe.skipIf(!hasTestDb)('access', () => {
 				[['lists.reserve', 'chat.send'], 'server'],
 				[['lists.reserve'], 'org'],
 				[['chat.send'], 'org'],
-				[['slots.manage', 'chat.send'], 'org']
+				[['slots.manage', 'chat.send'], 'org'],
+				// one in a reserved-slot group is the organisation's as well
+				[['lists.reserve'], 'group'],
+				[['chat.send'], 'group'],
+				[['slots.manage', 'chat.send'], 'group']
 			] as const) {
 				await holds([...caps]);
 				for (const route of routes) {
@@ -739,10 +753,10 @@ describe.skipIf(!hasTestDb)('access', () => {
 			});
 			expect(made.status).toBe(201);
 			const triggerId = (made.body as { trigger: { id: string } }).trigger.id;
-			for (const scope of ['server', 'org']) {
+			for (const scope of ['server', 'org', 'group']) {
 				const edit = await api(w, 'viewer', 'PATCH api/servers/[id]/triggers/[triggerId]', {
 					params: { id: w.server.id, triggerId },
-					body: { config: { reward: 'slot', scope } }
+					body: slot(scope)
 				});
 				expect([scope, edit.status]).toEqual([scope, 403]);
 			}

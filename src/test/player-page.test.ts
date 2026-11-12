@@ -539,6 +539,8 @@ describe.skipIf(!hasTestDb)('the player page', () => {
 			untilFull: true,
 			slotDays: 7,
 			scope: 'server' as const,
+			// the rule gives its slots on this server's own list, not in a reserved-slot group
+			group: null,
 			// the window's closed sessions and the one still open, on this server alone
 			seconds: 1200 + 300,
 			holdsSlot: { until: SLOT_UNTIL.toISOString() }

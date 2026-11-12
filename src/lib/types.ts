@@ -563,16 +563,30 @@ export interface DossierAction {
 	length: { until: string | null } | null;
 }
 
+/** One of the organisation's reserved-slot groups, as a rule that hands out slots may name it. */
+export interface RuleSlotGroup {
+	id: string;
+	name: string;
+	/** switched on now: off, its slots count nowhere until it is switched on */
+	on: boolean;
+	/** given to the server the rule is on */
+	here: boolean;
+}
+
 /** Where a player stands with a server's Seeding reward, as the rule adds it up. */
 export interface SeedRewardProgress {
 	/** the rule's terms: `minutes` of seed time over the last `windowDays` earn a slot for
-	 *  `slotDays`, here or on every server of the org */
+	 *  `slotDays`, here, on every server of the org, or in one of its reserved-slot groups */
 	minutes: number;
 	windowDays: number;
 	lowAt: number;
 	untilFull: boolean;
 	slotDays: number;
-	scope: 'server' | 'org';
+	scope: 'server' | 'org' | 'group';
+	/** the reserved-slot group a rule with that scope gives its slots in, and the player's entry in
+	 *  it if it holds them already (`until` null for one with no end); null for any other rule, for
+	 *  a group that is gone, and for whoever does not edit the organisation's reserved slots */
+	group: { name: string; held: { until: string | null } | null } | null;
 	/** seed time banked on this server in the window */
 	seconds: number;
 	/** a reserved slot the player holds here, which the rule passes over them for; `until` when
@@ -625,6 +639,11 @@ export interface TriggerView {
 	phase?: { on: boolean; since: string | null; why: string } | null;
 	/** a Bounty rule's open bounty: on whom, the run that set it, and when */
 	bounty?: { steamId: string; name: string; streak: number; setAt: string } | null;
+	/**
+	 * on a rule that gives its slots in a reserved-slot group which is no longer one of the
+	 * organisation's (as its rule list reads it): it gives none until it is pointed elsewhere
+	 */
+	slotGroupGone?: boolean;
 	/**
 	 * a Live server name rule's last write (the name and when) and why the latest try wrote nothing
 	 * ('' when it did); `restored` once its own name went back after it was switched off

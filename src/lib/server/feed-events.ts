@@ -102,6 +102,7 @@ import {
 	type BountyPlayer,
 	type OpenBounty
 } from './bounty';
+import { slotTargetOf } from './slot-scope';
 import { isDemoServer } from './env';
 import { drainMockFeed } from './mockgame';
 import { ingestBatch } from './feed';
@@ -795,7 +796,7 @@ async function actOnBounty(
 						name: claimer,
 						reason: `Bounty on ${b.name}, ${serverName}`.slice(0, 200),
 						slotDays: cfg.slotDays,
-						scope: cfg.scope
+						...slotTargetOf(cfg, 'server')
 					},
 					target: c.steamId,
 					okMessage: `Reserved a slot for ${claimer}.`,

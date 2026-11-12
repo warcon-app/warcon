@@ -12,6 +12,7 @@ import { validateAfkProtection, type AfkProtectionConfig } from './afk-protectio
 import { validateAfkWatch, type AfkWatchConfig } from './afk-watch';
 import { validateNameChange, type NameChangeConfig } from './name-change';
 import { validateBounty, type BountyConfig } from './bounty';
+import { validateSlotTarget, type SlotScope } from './slot-scope';
 import { validateRotationShuffle, type RotationShuffleConfig } from './rotation-shuffle';
 import { validateLiveName } from './live-name';
 import { validateRestartSkip, type RestartSkipConfig } from './restart-skip';
@@ -208,16 +209,22 @@ export interface TeamKillConfig extends Partial<SorryConfig> {
 	kickReason: string;
 	notCounted?: string[];
 }
-/** Where a Seeding reward's slot goes: this server's own list, or the organisation's (every server). */
-export type SeedScope = 'server' | 'org';
+/**
+ * Where a Seeding reward's slot goes: this server's own list, the organisation's (every server), or
+ * one of the organisation's reserved-slot groups.
+ */
+export type SeedScope = SlotScope;
 /**
  * A reserved slot for players who stay while the server is low: time on with at most `lowAt`
  * players counts as seed time, and `minutes` of it within `windowDays` earns a slot for
- * `slotDays`, on this server alone or across the organisation. `message` is whispered on the
- * grant ('' for none). Rules saved before `scope` existed have none and hand out org-wide slots.
+ * `slotDays`, on this server alone, across the organisation, or in the reserved-slot group
+ * `groupId`. `message` is whispered on the grant ('' for none). Rules saved before `scope` existed
+ * have none and hand out org-wide slots.
  */
 export interface SeedRewardConfig {
 	scope?: SeedScope;
+	/** the reserved-slot group the slot goes in, when `scope` is 'group' */
+	groupId?: string;
 	lowAt: number;
 	/** count seed time only once the server has filled with the player still on */
 	untilFull: boolean;
@@ -433,7 +440,7 @@ export function validateConfig(kind: TriggerKind, raw: unknown): TriggerConfig {
 			if (fullAt !== null && fullAt <= lowAt)
 				throw new ApiError(400, 'Filled must be more players than the seeding threshold.');
 			return {
-				scope: c.scope === 'server' ? 'server' : 'org',
+				...validateSlotTarget(c, 'org'),
 				lowAt,
 				untilFull: c.untilFull === undefined ? true : !!c.untilFull,
 				fullAt,

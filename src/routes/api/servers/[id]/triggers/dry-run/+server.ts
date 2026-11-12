@@ -3,7 +3,7 @@ import { getEnv } from '$lib/server/env';
 import { ApiError, apiJson, param, readJson, route } from '$lib/server/http';
 import { requireServerCap } from '$lib/server/access';
 import { gateway } from '$lib/server/gateway';
-import { dryRun, isTriggerKind, requireRuleCaps } from '$lib/server/triggers';
+import { dryRun, isTriggerKind, requireRuleCaps, requireRuleGroup } from '$lib/server/triggers';
 
 export const POST = route(async (event) => {
 	const env = getEnv();
@@ -17,6 +17,8 @@ export const POST = route(async (event) => {
 	if (!isTriggerKind(body.kind)) throw new ApiError(400, 'Unknown trigger kind.');
 	// A dry run names the players a rule would act on and why: for those who could save the rule.
 	requireRuleCaps(body.kind, body.config, server, access);
+	// And a rule that gives its slots in a group is replayed against one of this organisation's only.
+	await requireRuleGroup(env, server, body.kind, body.config);
 	// The slots the live rules go by: the server's list as the panel keeps it (its config document),
 	// the running list where the build serves no document.
 	const reserved = () =>

@@ -51,7 +51,9 @@ export function seedRewardGranted(g: {
 	org: { id: string; name: string };
 	server: { id: string; name: string };
 	player: { steamId: string; name: string };
-	scope: 'server' | 'org';
+	scope: 'server' | 'org' | 'group';
+	/** the reserved-slot group the slot is in, for a rule that gives its slots in one */
+	group?: { id: string; name: string } | null;
 	expiresAt: Date;
 	days: number;
 	rule: { id: string | null; name: string };
@@ -67,7 +69,12 @@ export function seedRewardGranted(g: {
 			org: g.org,
 			server: g.server,
 			player: g.player,
-			slot: { scope: g.scope, expiresAt: g.expiresAt.toISOString(), days: g.days },
+			slot: {
+				scope: g.scope,
+				expiresAt: g.expiresAt.toISOString(),
+				days: g.days,
+				...(g.group ? { group: g.group } : {})
+			},
 			rule: g.rule,
 			seedMinutes: g.seedMinutes
 		}

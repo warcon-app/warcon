@@ -31,6 +31,8 @@ import { getProfiles, isSteamId, steamEnabled, type SteamProfileRow } from './st
 import { accountAgeDays, assessRisk, namesResemble, type Risk, type RiskPerformance } from './risk';
 import { riskPerformanceFor } from './leaderboards';
 import { MAX_REASON, type SeedRewardConfig } from './trigger-rules';
+import { groupIn } from './slot-groups';
+import { slotScopeOf } from './slot-scope';
 import { MAX_CHAT } from '$lib/chat';
 import { DEFAULT_BAN_MESSAGE } from '$lib/ban-message';
 import type {
@@ -569,7 +571,10 @@ export function actionParts(
 /**
  * Where the player stands with this server's Seeding reward, added up as the rule does it: seed
  * time banked here over the rule's window, by sessions that ended in it and the one still open.
- * The rule's terms are how the server is run, so only those who hold Automation here see them.
+ * The rule's terms are how the server is run, so only those who hold Automation here see them. A
+ * rule that gives its slots in a reserved-slot group names it, and says whether the group holds
+ * the player already, only to those who edit the organisation's reserved slots: a group's name
+ * and who is in it are theirs.
  */
 async function seedProgress(
 	env: Env,
@@ -593,6 +598,24 @@ async function seedProgress(
 	if (!rule) return null;
 	const c = rule.config as SeedRewardConfig;
 	const from = new Date(now.getTime() - c.windowDays * 86400_000);
+	const scope = slotScopeOf(c, 'org');
+	const group =
+		scope === 'group' && access.caps.has('lists.reserve')
+			? await groupIn(env, server.orgId, c.groupId)
+			: null;
+	const [inGroup] = group
+		? await env.db
+				.select({ expiresAt: listEntries.expiresAt })
+				.from(listEntries)
+				.where(
+					and(
+						eq(listEntries.listId, group.id),
+						eq(listEntries.steamId, steamId),
+						isNull(listEntries.removedAt)
+					)
+				)
+				.limit(1)
+		: [];
 	const [[seed], [slot]] = await Promise.all([
 		env.db.execute<{ seconds: string | null }>(sql`
 			SELECT SUM(seed_seconds) AS seconds FROM player_sessions
@@ -620,7 +643,13 @@ async function seedProgress(
 		lowAt: c.lowAt,
 		untilFull: !!c.untilFull,
 		slotDays: c.slotDays,
-		scope: c.scope === 'server' ? 'server' : 'org',
+		scope,
+		group: group
+			? {
+					name: group.name,
+					held: inGroup ? { until: inGroup.expiresAt?.toISOString() ?? null } : null
+				}
+			: null,
 		seconds: num(seed?.seconds),
 		holdsSlot: slot?.held
 			? { until: slot.endless || !slot.until ? null : new Date(slot.until).toISOString() }

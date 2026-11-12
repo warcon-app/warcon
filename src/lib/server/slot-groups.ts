@@ -9,13 +9,21 @@
 // Every function here takes a group already found with groupOf, under the org the caller was
 // checked against: a group of another org, the default list, a server's own list, a ban list or an
 // archived group is never reached.
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Env } from './env';
 import { ApiError, newId, str } from './http';
 import { writeAudit } from './audit';
 import type { OrgRow, SessionUser } from './access';
 import type { Tx } from './db';
-import { listEntries, lists, serverLists, servers, type ListRow } from './db/schema';
+import {
+	listEntries,
+	lists,
+	serverLists,
+	servers,
+	triggers,
+	type ListRow,
+	type ServerRow
+} from './db/schema';
 import {
 	insertEntry,
 	lockOrg,
@@ -30,7 +38,7 @@ import { isListOn } from './lists-plan';
 import { requireSteamId } from './steam';
 import { gateway } from './gateway';
 import { isTier, type Tier } from '$lib/queue-doc';
-import type { ListEntryView, ListSyncSummary, SlotGroupView } from '$lib/types';
+import type { ListEntryView, ListSyncSummary, RuleSlotGroup, SlotGroupView } from '$lib/types';
 
 const NAME_MAX = 40;
 /** A window may be set up to a year ahead, and must last past the next minute. */
@@ -64,28 +72,56 @@ const given = (tier: number | null): string =>
 	tier === null ? 'Reserved slot' : `Queue priority tier ${tier}`;
 
 /**
+ * What makes a row of `lists` one of an org's groups while it stands: the org's, no server's own,
+ * a reserved-slot list, not the default one, not taken away. Every lookup of a group goes by this.
+ */
+const groupsOf = (orgId: string) =>
+	and(
+		eq(lists.orgId, orgId),
+		isNull(lists.serverId),
+		eq(lists.kind, 'reserve'),
+		eq(lists.isDefault, false),
+		isNull(lists.archivedAt)
+	);
+
+/**
+ * One of an org's groups, by id, while it stands. Anything else under that id (another org's group,
+ * the default list, a server's own list, a ban list, an archived group) is no group: null.
+ */
+export async function groupIn(env: Env, orgId: string, groupId: unknown): Promise<ListRow | null> {
+	const id = typeof groupId === 'string' ? str(groupId, 64) : '';
+	const [row] = id
+		? await env.db
+				.select()
+				.from(lists)
+				.where(and(eq(lists.id, id), groupsOf(orgId)))
+				.limit(1)
+		: [];
+	return row ?? null;
+}
+
+/** Of these ids, the ones that are groups of the org while they stand (as groupIn has it). */
+export async function groupsStanding(
+	env: Env,
+	orgId: string,
+	groupIds: string[]
+): Promise<Set<string>> {
+	const ids = [...new Set(groupIds.filter(Boolean))];
+	if (!ids.length) return new Set();
+	const rows = await env.db
+		.select({ id: lists.id })
+		.from(lists)
+		.where(and(inArray(lists.id, ids), groupsOf(orgId)));
+	return new Set(rows.map((r) => r.id));
+}
+
+/**
  * One of the org's groups, by id. Anything else under that id (another org's group, the default
  * list, a server's own list, a ban list, an archived group) is "Group not found.", before anything
  * is read from it or written to it.
  */
 export async function groupOf(env: Env, org: OrgRow, groupId: unknown): Promise<ListRow> {
-	const id = str(groupId, 64);
-	const [row] = id
-		? await env.db
-				.select()
-				.from(lists)
-				.where(
-					and(
-						eq(lists.id, id),
-						eq(lists.orgId, org.id),
-						isNull(lists.serverId),
-						eq(lists.kind, 'reserve'),
-						eq(lists.isDefault, false),
-						isNull(lists.archivedAt)
-					)
-				)
-				.limit(1)
-		: [];
+	const row = await groupIn(env, org.id, groupId);
 	if (!row) throw new ApiError(404, 'Group not found.', 'not_found');
 	return row;
 }
@@ -299,6 +335,14 @@ export async function archiveGroup(
 	group: ListRow
 ): Promise<{ sync: ListSyncSummary }> {
 	const now = new Date();
+	// A rule that gives its slots here would go on promising them: it is pointed elsewhere first.
+	const fed = await serversGivingIn(env, org.id, group.id);
+	if (fed.length)
+		throw new ApiError(
+			409,
+			`A rule on ${fed.join(', ')} gives its reserved slots in ${group.name}. Change where that rule's slots go first.`,
+			'in_use'
+		);
 	await stillThere(
 		env.db
 			.update(lists)
@@ -570,4 +614,100 @@ export async function updateGroupEntry(
 		}
 	});
 	return { entry: { steamId, reason: row.reason, expiresAt: iso(row.expiresAt) } };
+}
+
+// ---- a rule's group ------------------------------------------------------------------------------
+// A Seeding reward or a Bounty rule may give its slot in a group instead of the org's list or the
+// server's own (slot-scope.ts). The rule's settings hold the group's id and nothing else of it, and
+// the id is never taken at its word: groupIn finds it under the rule's own organisation when the
+// rule is saved (triggers.ts) and again each time a slot is written (outbox.ts).
+
+/** Whether a group's slots count on a server at `now`: the group is on, and given to that server. */
+export async function groupReaches(
+	env: Env,
+	group: ListRow,
+	serverId: string,
+	now = new Date()
+): Promise<boolean> {
+	if (!isListOn(group, now)) return false;
+	const [given] = await env.db
+		.select({ serverId: serverLists.serverId })
+		.from(serverLists)
+		.where(and(eq(serverLists.listId, group.id), eq(serverLists.serverId, serverId)))
+		.limit(1);
+	return !!given;
+}
+
+/** Of these players, the ones a group holds already (an entry not withdrawn and not expired). */
+export async function groupHolders(
+	env: Env,
+	groupId: string,
+	steamIds: string[]
+): Promise<Set<string>> {
+	if (!steamIds.length) return new Set();
+	const rows = await env.db
+		.select({ steamId: listEntries.steamId })
+		.from(listEntries)
+		.where(
+			and(
+				eq(listEntries.listId, groupId),
+				inArray(listEntries.steamId, steamIds),
+				isNull(listEntries.removedAt)
+			)
+		);
+	return new Set(rows.map((r) => r.steamId));
+}
+
+/**
+ * The org's groups as a rule's editor on one of its servers offers them, by name: for those who
+ * edit the org's reserved slots, as the groups themselves are.
+ */
+export async function ruleSlotGroups(
+	env: Env,
+	server: Pick<ServerRow, 'id' | 'orgId'>,
+	now = new Date()
+): Promise<RuleSlotGroup[]> {
+	const groups = await env.db
+		.select()
+		.from(lists)
+		.where(groupsOf(server.orgId))
+		.orderBy(sql`lower(${lists.name})`);
+	if (!groups.length) return [];
+	const given = await env.db
+		.select({ listId: serverLists.listId })
+		.from(serverLists)
+		.where(
+			and(
+				eq(serverLists.serverId, server.id),
+				inArray(
+					serverLists.listId,
+					groups.map((g) => g.id)
+				)
+			)
+		);
+	const here = new Set(given.map((g) => g.listId));
+	return groups.map((g) => ({
+		id: g.id,
+		name: g.name,
+		on: isListOn(g, now),
+		here: here.has(g.id)
+	}));
+}
+
+/** The org's servers with a rule that gives its slots in the group, by name. */
+async function serversGivingIn(env: Env, orgId: string, groupId: string): Promise<string[]> {
+	const rows = await env.db
+		.selectDistinct({ name: servers.name })
+		.from(triggers)
+		.innerJoin(servers, eq(servers.id, triggers.serverId))
+		.where(
+			and(
+				eq(servers.orgId, orgId),
+				inArray(triggers.kind, ['seed_reward', 'bounty']),
+				sql`${triggers.config}->>'scope' = 'group'`,
+				sql`${triggers.config}->>'groupId' = ${groupId}`
+			)
+		)
+		.orderBy(asc(servers.name));
+	return rows.map((r) => r.name);
 }
