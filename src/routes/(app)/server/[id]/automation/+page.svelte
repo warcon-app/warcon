@@ -298,7 +298,7 @@
 			case 'seed_reward':
 				return canSlotHere || canSlotOrg
 					? ''
-					: 'Saving needs the Reserved slots capability (or Org reserved slots, for a slot on every server) as well as Automation.';
+					: 'Saving needs the Reserved slots capability (or Org reserved slots, for a slot on every server or in a group) as well as Automation.';
 			case 'bounty':
 				return !data.feed
 					? 'Needs the kill feed, which is off on this server. Turn it on under Config.'
@@ -356,11 +356,23 @@
 		}
 	});
 	/**
-	 * what a Seeding reward may hand out: a slot on this server (Reserved slots) or on every server
-	 * (Org reserved slots)
+	 * what a Seeding reward may hand out: a slot on this server (Reserved slots), or on every server
+	 * or in one of the organisation's reserved-slot groups (Org reserved slots)
 	 */
 	let canSlotHere = $derived(can(data.server.caps, 'slots.manage'));
 	let canSlotOrg = $derived(can(data.server.caps, 'lists.reserve'));
+	/** the organisation's groups, for those who edit its reserved slots; null for everyone else */
+	let slotGroups = $derived(data.slotGroups);
+	const slotGroup = (id: unknown) => slotGroups?.find((g) => g.id === id) ?? null;
+	/** where a rule's slot goes, for its line in the table */
+	const slotWhere = (c: Record<string, unknown>, org: string, here: string) =>
+		c.scope === 'server'
+			? here
+			: c.scope === 'group'
+				? slotGroups
+					? `in ${slotGroup(c.groupId)?.name ?? 'a group that is gone'}`
+					: 'in a reserved-slot group'
+				: org;
 	/**
 	 * what a Kill distance rule may do: flag or kick (Kick), warn (Chat), kill and whisper (Kill and
 	 * Chat), ban on this server's list (Bans) or the org's (Org ban list)
@@ -643,7 +655,9 @@
 		warnMinutes: number;
 		windowDays: number;
 		slotDays: number;
-		slotScope: 'server' | 'org';
+		slotScope: 'server' | 'org' | 'group';
+		/** the reserved-slot group, when the slot goes in one */
+		slotGroupId: string;
 		characters: 'off' | 'latin' | 'ascii';
 		extraScripts: string[];
 		allowSymbols: boolean;
@@ -971,7 +985,17 @@
 			windowDays: n('windowDays', 7),
 			slotDays: n('slotDays', kind === 'bounty' ? 1 : 7),
 			// a rule saved before the scope existed hands out org-wide slots; a new one, this server's
-			slotScope: c.scope === 'server' ? 'server' : t ? 'org' : canSlotHere ? 'server' : 'org',
+			slotScope:
+				c.scope === 'server'
+					? 'server'
+					: c.scope === 'group'
+						? 'group'
+						: t
+							? 'org'
+							: canSlotHere
+								? 'server'
+								: 'org',
+			slotGroupId: typeof c.groupId === 'string' ? c.groupId : '',
 			characters: c.characters === 'ascii' || c.characters === 'off' ? c.characters : 'latin',
 			extraScripts: Array.isArray(c.extraScripts) ? (c.extraScripts as string[]) : [],
 			allowSymbols: b('allowSymbols', false),
@@ -1268,6 +1292,7 @@
 					windowDays: Number(f.windowDays),
 					slotDays: Number(f.slotDays),
 					scope: f.slotScope,
+					...(f.slotScope === 'group' ? { groupId: f.slotGroupId } : {}),
 					message: f.message
 				};
 			case 'bounty':
@@ -1277,6 +1302,7 @@
 					reward: f.bountyReward,
 					slotDays: Number(f.slotDays),
 					scope: f.slotScope,
+					...(f.slotScope === 'group' ? { groupId: f.slotGroupId } : {}),
 					setMessage: f.setMessage,
 					claimMessage: f.claimMessage,
 					whisper: f.whisper
@@ -1690,7 +1716,7 @@
 					`${c.streak} kills without dying, with ${c.minPlayers}+ on`,
 					c.reward === 'none'
 						? 'announced only'
-						: `reserved slot ${c.scope === 'org' ? 'on every server' : 'here'} for ${days} day${days === 1 ? '' : 's'}`,
+						: `reserved slot ${slotWhere(c, 'on every server', 'here')} for ${days} day${days === 1 ? '' : 's'}`,
 					c.claimMessage ? 'announces the claim' : '',
 					c.whisper ? 'whispers the claimer' : ''
 				]
@@ -1698,7 +1724,7 @@
 					.join(' · ');
 			}
 			case 'seed_reward':
-				return `${c.minutes} min with ${c.lowAt} or fewer on${c.untilFull === false ? '' : `, staying until ${typeof c.fullAt === 'number' ? `${c.fullAt}+ on` : 'it fills'}`}, within ${c.windowDays} day${c.windowDays === 1 ? '' : 's'} · slot ${c.scope === 'server' ? 'here' : 'on every server'} for ${c.slotDays} day${c.slotDays === 1 ? '' : 's'}${c.message ? ' · with a whisper' : ''}`;
+				return `${c.minutes} min with ${c.lowAt} or fewer on${c.untilFull === false ? '' : `, staying until ${typeof c.fullAt === 'number' ? `${c.fullAt}+ on` : 'it fills'}`}, within ${c.windowDays} day${c.windowDays === 1 ? '' : 's'} · slot ${slotWhere(c, 'on every server', 'here')} for ${c.slotDays} day${c.slotDays === 1 ? '' : 's'}${c.message ? ' · with a whisper' : ''}`;
 			case 'rotation_shuffle': {
 				const maps = Array.isArray(c.maps) ? (c.maps as string[]) : [];
 				return `${maps.length ? maps.map((m) => mapLabel(data.catalog, m)).join(', ') : 'The maps'} in turn · zones in turn · a new order every day`;
@@ -1956,6 +1982,13 @@
 							{describe(t.kind, t.config)}
 						{/if}
 					</div>
+					{#if t.slotGroupGone}
+						<!-- said to everyone who reads the rules: it names no group, only that there is none -->
+						<div class="mt-0.5 text-[12px] text-warn">
+							The reserved-slot group it gives its slots in is gone, so it gives none. Edit the rule
+							to choose where they go.
+						</div>
+					{/if}
 					{#if t.kind === 'bounty' && t.enabled && t.bounty}
 						{@const b = t.bounty}
 						<div class="mt-0.5 text-[12px] text-mist-100">
@@ -2146,6 +2179,77 @@
 			<p class="text-warn">Not filled here: {odd.join(' ')}</p>
 		{/if}
 	</div>
+{/snippet}
+
+<!-- A slot in one of the organisation's reserved-slot groups: offered to those who edit its
+     reserved slots (they get the groups by name). Anyone else sees that a rule names a group and
+     no more, and cannot save one. (A snippet's parameter takes no bind:group, so this radio follows
+     the form's scope by hand; the two beside it are bound to it.) -->
+{#snippet slotGroupChoice(f: Form, off: boolean)}
+	{@const groups = slotGroups ?? []}
+	{@const usable = canSlotOrg && !off && groups.length > 0}
+	{#if groups.length || f.slotScope === 'group'}
+		<div class="flex flex-wrap items-center gap-2">
+			<label class="flex items-center gap-2 {usable ? '' : 'text-mist-600'}"
+				><input
+					type="radio"
+					checked={f.slotScope === 'group'}
+					disabled={!usable}
+					onchange={() => {
+						f.slotScope = 'group';
+						if (!slotGroup(f.slotGroupId)) f.slotGroupId = groups[0]?.id ?? '';
+					}}
+				/>
+				{slotGroups ? 'in the group' : 'in a reserved-slot group'}</label
+			>
+			{#if slotGroups}
+				<select
+					class="input w-auto pr-[30px]"
+					aria-label="Reserved-slot group"
+					bind:value={f.slotGroupId}
+					disabled={!usable || f.slotScope !== 'group'}
+					required={f.slotScope === 'group'}
+				>
+					{#if !slotGroup(f.slotGroupId)}
+						<option value={f.slotGroupId} disabled
+							>{f.slotGroupId ? 'A group that is gone' : 'Choose a group'}</option
+						>
+					{/if}
+					{#each groups as g (g.id)}
+						<option value={g.id}>{g.name}{g.on ? '' : ' (off)'}</option>
+					{/each}
+				</select>
+			{/if}
+		</div>
+	{:else if slotGroups && canSlotOrg && !off}
+		<!-- nothing to choose yet: say where groups are made -->
+		<p class="basis-full text-[12px] text-mist-600">
+			Or in a reserved-slot group, once the organisation has one: they are made on its
+			<a
+				class="text-accent hover:underline"
+				href="/orgs/{encodeURIComponent(data.server.orgId)}/reserved">Reserved slots</a
+			> tab.
+		</p>
+	{/if}
+{/snippet}
+
+<!-- What the group chosen means for the slot: nothing while it is off, and only on its servers. -->
+{#snippet slotGroupNote(f: Form)}
+	{@const g = f.slotScope === 'group' ? slotGroup(f.slotGroupId) : null}
+	{#if f.slotScope === 'group' && slotGroups && !g && f.slotGroupId}
+		<p class="text-[12px] text-warn">
+			The group this rule gave its slots in is gone, so it gives none. Choose where they go.
+		</p>
+	{:else if g && !g.on}
+		<p class="text-[12px] text-mist-400">
+			{g.name} is switched off. The player goes on its list now and holds a slot once it is switched on;
+			the slot's days run from the grant either way.
+		</p>
+	{:else if g && !g.here}
+		<p class="text-[12px] text-mist-400">
+			{g.name} is not given to this server. The slot counts on the servers it is given to.
+		</p>
+	{/if}
 {/snippet}
 
 {#snippet dryResult(r: DryRunResult, title: string)}
@@ -4043,7 +4147,9 @@
 								><input type="radio" bind:group={f.slotScope} value="org" disabled={!canSlotOrg} />
 								on every server in the organisation</label
 							>
+							{@render slotGroupChoice(f, false)}
 						</div>
+						{@render slotGroupNote(f)}
 					</fieldset>
 					<fieldset class="space-y-2">
 						<legend class="field-label">Whisper on the grant, blank for none</legend>
@@ -4057,6 +4163,9 @@
 						every server goes on the organisation's, which this server applies at once and the
 						others at their next sync. Either lapses on its own and can be earned again. Players who
 						already hold a reserved slot here are skipped.
+						{#if slotGroups?.length || f.slotScope === 'group'}A slot in a reserved-slot group goes
+							on that group's list, and counts where and while the group does: players the group
+							already holds are skipped too.{/if}
 					</p>
 				{:else if f.kind === 'bounty'}
 					<fieldset class="space-y-1.5 text-[13px]">
@@ -4138,7 +4247,9 @@
 									disabled={!canSlotOrg || f.bountyReward !== 'slot'}
 								/> on every server in the organisation</label
 							>
+							{@render slotGroupChoice(f, f.bountyReward !== 'slot')}
 						</div>
+						{#if f.bountyReward === 'slot'}<div class="pl-5">{@render slotGroupNote(f)}</div>{/if}
 						<label class="flex items-center gap-2"
 							><input
 								type="radio"
