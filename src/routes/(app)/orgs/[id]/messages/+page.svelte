@@ -9,6 +9,7 @@
 	import { toast } from '$lib/toast.svelte';
 	import RowMenu from '$lib/components/RowMenu.svelte';
 	import { forgetSavedMessages } from '$lib/saved-messages-load';
+	import ChatNamesPanel from './ChatNamesPanel.svelte';
 	import {
 		cleanSavedMessage,
 		MAX_SAVED_MESSAGE_NAME,
@@ -202,4 +203,13 @@
 			</span>
 		</div>
 	</form>
+</div>
+
+<div class="mt-4">
+	<ChatNamesPanel
+		org={data.org}
+		names={data.chatNames}
+		savedAt={data.chatNamesAt}
+		savedBy={data.chatNamesBy}
+	/>
 </div>
