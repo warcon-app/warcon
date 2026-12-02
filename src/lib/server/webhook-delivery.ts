@@ -167,6 +167,7 @@ const ACTION_TITLES: Record<string, string> = {
 	'trigger.name_filter': 'Trigger · name filter',
 	'trigger.kill_rate': 'Trigger · kill rate watch',
 	'trigger.two_teams': 'Trigger · team balance',
+	'trigger.switch_cooldown': 'Trigger · team switch cooldown',
 	'trigger.kill_distance': 'Trigger · kill distance watch',
 	'trigger.afk_protection': 'Trigger · AFK protection',
 	'trigger.afk_watch': 'Trigger · AFK watch',

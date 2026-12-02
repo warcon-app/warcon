@@ -960,6 +960,7 @@ export const triggers = pgTable(
 				'name_filter',
 				'kill_rate',
 				'two_teams',
+				'switch_cooldown',
 				'kill_distance',
 				'afk_protection',
 				'afk_watch',

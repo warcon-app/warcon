@@ -101,6 +101,8 @@ export const MESSAGE_RULES: Readonly<Partial<Record<TriggerKind, MessageRule>>> 
 		player: true
 	},
 	two_teams: { fields: ['message'], own: ['team'], player: true },
+	// the side the player was moved back to, and the whole minutes before they may switch
+	switch_cooldown: { fields: ['message'], own: ['team', 'minutes'], player: true },
 	kill_distance: {
 		fields: ['reason'],
 		own: ['weapon', 'distance', 'count'],

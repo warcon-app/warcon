@@ -7,6 +7,7 @@ import { validateNameFilter, type NameFilterConfig } from './name-filter';
 import { validateKillRate, type KillRateConfig } from './kill-rate';
 import { validateKillDistance, type KillDistanceConfig } from './kill-distance';
 import { validateTwoTeams, type TwoTeamsConfig } from './two-teams';
+import { validateSwitchCooldown, type SwitchCooldownConfig } from './switch-cooldown';
 import { validateAfkProtection, type AfkProtectionConfig } from './afk-protection';
 import { validateAfkWatch, type AfkWatchConfig } from './afk-watch';
 import { validateNameChange, type NameChangeConfig } from './name-change';
@@ -61,7 +62,8 @@ export const TRIGGER_KINDS: TriggerKind[] = [
 	'death_whisper',
 	'chat_command',
 	'staff_call',
-	'map_vote'
+	'map_vote',
+	'switch_cooldown'
 ];
 export const TRIGGER_LABELS: Record<TriggerKind, string> = {
 	welcome: 'Welcome whisper',
@@ -89,7 +91,8 @@ export const TRIGGER_LABELS: Record<TriggerKind, string> = {
 	death_whisper: 'Death whisper',
 	chat_command: 'Chat command',
 	staff_call: 'Staff call',
-	map_vote: 'Map vote'
+	map_vote: 'Map vote',
+	switch_cooldown: 'Team switch cooldown'
 };
 
 export interface WelcomeConfig {
@@ -251,6 +254,7 @@ export type TriggerConfig =
 	| NameFilterConfig
 	| KillRateConfig
 	| TwoTeamsConfig
+	| SwitchCooldownConfig
 	| KillDistanceConfig
 	| AfkProtectionConfig
 	| NameChangeConfig
@@ -455,6 +459,8 @@ export function validateConfig(kind: TriggerKind, raw: unknown): TriggerConfig {
 			return validateKillRate(c);
 		case 'two_teams':
 			return validateTwoTeams(c);
+		case 'switch_cooldown':
+			return validateSwitchCooldown(c);
 		case 'kill_distance':
 			return validateKillDistance(c);
 		case 'afk_protection':

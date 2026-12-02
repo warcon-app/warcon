@@ -537,6 +537,7 @@ describe.skipIf(!hasTestDb)('access', () => {
 				['kill_distance', { causes: [DEFIB], action: 'ban' }, 'bans.manage'],
 				['kill_distance', { causes: [DEFIB], action: 'ban', banScope: 'org' }, 'lists.ban'],
 				['two_teams', { closedFaction: 'Lonestar' }, 'players.move'],
+				['switch_cooldown', { message: '' }, 'players.move'],
 				['afk_protection', {}, 'players.kill'],
 				['afk_watch', {}, 'players.kick'],
 				['afk_watch', { action: 'alert' }, 'players.kick'],
@@ -751,13 +752,14 @@ describe.skipIf(!hasTestDb)('access', () => {
 			expect(second.status).toBe(409);
 		});
 
-		// The first three kick, so they need Kick as well as Automation, and the Death whisper Chat;
-		// each keeps a list of players it never acts on, which nobody who could not save the rule can
-		// change.
+		// The first three kick, so they need Kick as well as Automation, the Team switch cooldown Move
+		// and the Death whisper Chat; each keeps a list of players it never acts on, which nobody who
+		// could not save the rule can change.
 		for (const [what, kind, rule] of [
 			['a Name filter rule', 'name_filter', { characters: 'ascii', action: 'alert' }],
 			['a Kick on connect risk rule', 'risk_kick', { watchlist: true }],
 			['an AFK watch rule', 'afk_watch', { minutes: 10 }],
+			['a Team switch cooldown rule', 'switch_cooldown', { message: '' }],
 			['a Death whisper rule', 'death_whisper', { messages: ['Join our Discord.'] }]
 		] as const)
 			test(`${what}: who may save, dry-run, switch it on and say whom it leaves alone`, async () => {
@@ -815,12 +817,13 @@ describe.skipIf(!hasTestDb)('access', () => {
 							body: { config: { ...config, exempt: [own] } }
 						})
 					].map((r) => r.status);
-					// a create that gets through answers 201
+					// a create that gets through answers 201, or 409 for a kind a server holds one of
+					// (refused only once the rights are checked)
 					expect([who, ...got]).toEqual([
 						who,
 						status,
 						status,
-						status === 200 ? 201 : status,
+						status === 200 ? (ONE_PER_SERVER.includes(kind) ? 409 : 201) : status,
 						status
 					]);
 					// a change let through is saved; a refused one leaves the list as it was
@@ -1424,7 +1427,8 @@ describe.skipIf(!hasTestDb)('access', () => {
 				restart_skip: {},
 				weather_cycle: { lightings: ['DayClear', 'DayLateRain'] },
 				staff_call: { commands: 'mods' },
-				map_vote: {}
+				map_vote: {},
+				switch_cooldown: {}
 			};
 			const save = (kind: string, name: string, config: Record<string, unknown>) =>
 				api(w, 'owner', 'POST api/servers/[id]/triggers', {
@@ -1442,50 +1446,62 @@ describe.skipIf(!hasTestDb)('access', () => {
 				expect((await save('welcome', name, { message: 'Hi' })).status).toBe(201);
 		});
 
-		test('a Team balance rule that whispers needs Chat as well', async () => {
-			const w = await seedWorld(env);
-			const params = { id: w.server.id };
-			const moves = { closedFaction: 'Lonestar' };
-			const whispers = { closedFaction: 'Lonestar', message: 'You are on {team}.' };
-			await env.db
-				.update(orgRoles)
-				.set({ capabilities: ['server.view', 'automation.manage', 'players.move'] })
-				.where(eq(orgRoles.id, w.roles.viewer));
-			const dryRun = (config: Record<string, unknown>) =>
-				api(w, 'viewer', 'POST api/servers/[id]/triggers/dry-run', {
-					params,
-					body: { kind: 'two_teams', config }
-				});
-			expect((await dryRun(whispers)).status).toBe(403);
-			expect(
-				(
-					await api(w, 'viewer', 'POST api/servers/[id]/triggers', {
+		for (const [what, kind, moves, whispers] of [
+			[
+				'a Team balance rule',
+				'two_teams',
+				{ closedFaction: 'Lonestar' },
+				{ closedFaction: 'Lonestar', message: 'You are on {team}.' }
+			],
+			[
+				'a Team switch cooldown rule',
+				'switch_cooldown',
+				{ message: '' },
+				{ message: 'Back on {team} for {minutes} min.' }
+			]
+		] as const)
+			test(`${what} that whispers needs Chat as well`, async () => {
+				const w = await seedWorld(env);
+				const params = { id: w.server.id };
+				await env.db
+					.update(orgRoles)
+					.set({ capabilities: ['server.view', 'automation.manage', 'players.move'] })
+					.where(eq(orgRoles.id, w.roles.viewer));
+				const dryRun = (config: object) =>
+					api(w, 'viewer', 'POST api/servers/[id]/triggers/dry-run', {
 						params,
-						body: { kind: 'two_teams', config: whispers }
-					})
-				).status
-			).toBe(403);
-			const made = await api(w, 'viewer', 'POST api/servers/[id]/triggers', {
-				params,
-				body: { kind: 'two_teams', config: moves }
-			});
-			expect(made.status).toBe(201);
-			const triggerId = (made.body as { trigger: { id: string } }).trigger.id;
-			const addWhisper = () =>
-				api(w, 'viewer', 'PATCH api/servers/[id]/triggers/[triggerId]', {
-					params: { ...params, triggerId },
-					body: { config: whispers }
+						body: { kind, config }
+					});
+				expect((await dryRun(whispers)).status).toBe(403);
+				expect(
+					(
+						await api(w, 'viewer', 'POST api/servers/[id]/triggers', {
+							params,
+							body: { kind, config: whispers }
+						})
+					).status
+				).toBe(403);
+				const made = await api(w, 'viewer', 'POST api/servers/[id]/triggers', {
+					params,
+					body: { kind, config: moves }
 				});
-			expect((await addWhisper()).status).toBe(403);
-			await env.db
-				.update(orgRoles)
-				.set({
-					capabilities: ['server.view', 'automation.manage', 'players.move', 'chat.send']
-				})
-				.where(eq(orgRoles.id, w.roles.viewer));
-			expect((await dryRun(whispers)).status).toBe(200);
-			expect((await addWhisper()).status).toBe(200);
-		});
+				expect(made.status).toBe(201);
+				const triggerId = (made.body as { trigger: { id: string } }).trigger.id;
+				const addWhisper = () =>
+					api(w, 'viewer', 'PATCH api/servers/[id]/triggers/[triggerId]', {
+						params: { ...params, triggerId },
+						body: { config: whispers }
+					});
+				expect((await addWhisper()).status).toBe(403);
+				await env.db
+					.update(orgRoles)
+					.set({
+						capabilities: ['server.view', 'automation.manage', 'players.move', 'chat.send']
+					})
+					.where(eq(orgRoles.id, w.roles.viewer));
+				expect((await dryRun(whispers)).status).toBe(200);
+				expect((await addWhisper()).status).toBe(200);
+			});
 
 		const rolePath = 'api/orgs/[id]/roles/[roleId]';
 

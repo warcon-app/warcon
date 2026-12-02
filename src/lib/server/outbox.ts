@@ -20,12 +20,15 @@ import { emit } from './events';
 import { isOwner, LostOwnership, ownedSince, withOwnedTransaction } from './leadership';
 import { settings } from './settings';
 import {
+	noteStaffMove,
 	recordDelivery,
 	SETTINGS_KEYS,
+	switchBackVerdict,
 	twoTeamsMoveVerdict,
 	type Intent,
 	type TriggerUpdate
 } from './triggers';
+import { SWITCH_BACK, switchBack } from './switch-cooldown';
 import { allMemory, memoryOf } from './observe';
 import { grantEntry, listOf, serverListOf } from './lists';
 import { getOrg, getServer } from './access';
@@ -376,6 +379,15 @@ function skipReason(row: OutboxRow, m: ReturnType<typeof memoryOf>): string | nu
 		const verdict = twoTeamsMoveVerdict(row);
 		if (verdict !== 'send' && verdict !== 'wait') return verdict;
 	}
+	// A Team switch cooldown move back for a player already off the side they switched to: they went
+	// back themselves, or someone moved them.
+	if (row.action === SWITCH_BACK) {
+		const from = (row.params as { from?: string } | null)?.from;
+		const p = m.players.find((q) => q.steamId === row.steamId);
+		if (from && p && p.faction !== from) return `Already off ${from}.`;
+		const verdict = switchBackVerdict(row);
+		if (verdict !== 'send' && verdict !== 'wait') return verdict;
+	}
 	return null;
 }
 
@@ -390,23 +402,43 @@ function mustWait(row: OutboxRow, m: ReturnType<typeof memoryOf>): boolean {
 			!!m?.playersAt &&
 			!m.players.some((p) => p.steamId === row.steamId) &&
 			m.presence.open.has(row.steamId)) ||
-		// a Team balance move whose deciding look is not written yet here
+		// a Team balance move, or a Team switch cooldown move back, whose deciding look is not written
+		// yet here
 		(row.triggerKind === 'two_teams' &&
 			row.action === 'changeTeam' &&
-			twoTeamsMoveVerdict(row) === 'wait')
+			twoTeamsMoveVerdict(row) === 'wait') ||
+		(row.action === SWITCH_BACK && switchBackVerdict(row) === 'wait')
 	);
 }
 
 /**
- * When a Team balance move was last sent for a player, by server and SteamID. The check above can only
- * tell a move landed from a player list taken after it, so a second move for the same player waits
- * for one (a retry claimed right behind the first would otherwise read the same list and go too).
+ * When a rule's move was last sent for a player, by server and SteamID: a Team balance move or a
+ * Team switch cooldown move back. The check above can only tell a move landed from a player list
+ * taken after it, so a second move for the same player, by either rule, waits for one (a retry
+ * claimed right behind the first, or the other rule's move of the same switcher, would otherwise
+ * read the same list and go too).
  */
 const movesSent = new Map<string, number>();
+const isRuleMove = (row: OutboxRow) =>
+	(row.triggerKind === 'two_teams' && row.action === 'changeTeam') || row.action === SWITCH_BACK;
 const moveOf = (row: OutboxRow) =>
-	row.triggerKind === 'two_teams' && row.action === 'changeTeam' && row.steamId
-		? `${row.serverId}:${row.steamId}`
-		: null;
+	isRuleMove(row) && row.steamId ? `${row.serverId}:${row.steamId}` : null;
+
+/**
+ * A rule's move the game took: noted, so the other rule that moves players takes the side as the
+ * player's own rather than undoing it (noteStaffMove).
+ */
+function noteRuleMove(row: OutboxRow): void {
+	const faction = (row.params as { faction?: unknown } | null)?.faction;
+	if (!isRuleMove(row) || !row.steamId || typeof faction !== 'string') return;
+	noteStaffMove(
+		row.serverId,
+		row.steamId,
+		faction,
+		Date.now(),
+		row.triggerKind === 'two_teams' ? 'two_teams' : 'switch_cooldown'
+	);
+}
 
 /** True while a Team balance move for this row's player went out after the last player list. */
 function moveUnconfirmed(row: OutboxRow, m: ReturnType<typeof memoryOf>): boolean {
@@ -450,9 +482,14 @@ function holdsFor(
 	const key = SETTINGS_KEYS[row.triggerKind];
 	const params = row.params as { rule?: string; on?: number | null } | null;
 	if (key && params?.rule !== key(rule.config)) return false;
-	// A Team balance move carries the switch-on it was decided under: switched off and on again
-	// since, the rule has started over and the move is not its decision.
-	if (row.triggerKind === 'two_teams' && params?.on !== undefined && 'state' in rule)
+	// A Team balance move, or a Team switch cooldown move back, carries the switch-on it was decided
+	// under: switched off and on again since, the rule has started over and the move is not its
+	// decision.
+	if (
+		(row.triggerKind === 'two_teams' || row.triggerKind === 'switch_cooldown') &&
+		params?.on !== undefined &&
+		'state' in rule
+	)
 		return params.on === ((rule.state as { enabledAt?: number } | null)?.enabledAt ?? null);
 	return true;
 }
@@ -568,7 +605,9 @@ async function deliverOne(env: Env, row: OutboxRow): Promise<'held' | 'refused' 
 				if (!isOwner()) throw new LostOwnership();
 				const client = await WardogsClient.forServer(env, m!.server);
 				noteMoveSent(row);
-				return execute(client, row, () => voteNames(env, m!.server.orgId));
+				const done = await execute(client, row, () => voteNames(env, m!.server.orgId));
+				noteRuleMove(row);
+				return done;
 			},
 			settings().outboxLeaseMs
 		);
@@ -884,7 +923,8 @@ const retryAfterOf = (r: unknown): number =>
  * A rule's whisper, kick or kill carries what it tells one player, their stats across the
  * organisation among it: what became of it is told in the panel's own words, never the game's,
  * which staff of this server read (Recent actions, the audit trail, Discord) and which might repeat
- * the text. A kill says in its own fixed words whether the player was killed and told. A rotation
+ * the text. A kill says in its own fixed words whether the player was killed and told, a move back
+ * whether the player was moved and told. A rotation
  * shuffle writes the config document, whose refusals can quote the file. A skip of the map a server
  * came up on, and a rule's change of the weather, say which maps or lighting in their own words, as
  * a map vote's opening and its winner put next (in the config document) do.
@@ -893,6 +933,7 @@ const OWN_WORDS = new Set([
 	'whisper',
 	'kick',
 	RULE_KILL,
+	SWITCH_BACK,
 	ROTATION_SHUFFLE,
 	RESTART_SKIP,
 	WEATHER_CYCLE,
@@ -902,6 +943,7 @@ const OWN_WORDS = new Set([
 /** Of those, the ones whose result is the panel's own account (names, counts), kept as it is. */
 const OWN_RESULT = new Set([
 	RULE_KILL,
+	SWITCH_BACK,
 	ROTATION_SHUFFLE,
 	RESTART_SKIP,
 	WEATHER_CYCLE,
@@ -1026,6 +1068,7 @@ async function execute(
 	const params = (row.params as Record<string, unknown>) ?? {};
 	if (row.action === AFK_ROUND) return afkRound(client, params, memoryOf(row.serverId));
 	if (row.action === RULE_KILL) return killAndTell(client, params);
+	if (row.action === SWITCH_BACK) return switchBack(client, params);
 	if (row.action === ROTATION_SHUFFLE)
 		try {
 			return await shuffleOnServer(client, params);
