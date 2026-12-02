@@ -44,6 +44,8 @@
 		MAX_COMMAND_REPLIES,
 		MAX_COMMAND_WORD,
 		MAX_STAFF_WORDS,
+		SORRY_DEFAULTS,
+		SORRY_LIMITS,
 		STAFF_CALL_DEFAULTS
 	} from '$lib/chat-commands';
 	import RulePicker from '$lib/components/RulePicker.svelte';
@@ -360,6 +362,11 @@
 	let canChat = $derived(can(data.server.caps, 'chat.send'));
 	/** a chat rule has the panel read what players type, which is for those who may read it */
 	let canReadChat = $derived(can(data.server.caps, 'chat.read'));
+	/** Why a Team kill limit's sorry cannot be switched on here, '' when it can: it reads the chat. */
+	let sorryNeeds = $derived(
+		!data.features.chat ? 'needs Season 3 chat' : !canReadChat ? 'needs Read chat' : ''
+	);
+	let sorryCan = $derived(!sorryNeeds);
 	let canKill = $derived(can(data.server.caps, 'players.kill'));
 	let canBanHere = $derived(can(data.server.caps, 'bans.manage'));
 	/** a Rotation shuffle rule rewrites the rotation in the config document */
@@ -609,6 +616,14 @@
 		kickAt: number;
 		kickReason: string;
 		notCounted: string[];
+		/** a Team kill limit lets players take a team kill back by saying sorry in chat */
+		sorryOn: boolean;
+		sorryWords: string;
+		sorryPerMatch: number;
+		sorrySeconds: number;
+		sorryHint: string;
+		sorryReply: string;
+		sorryRefused: string;
 		lowAt: number;
 		untilFull: boolean;
 		fullAt: number | null;
@@ -910,6 +925,17 @@
 			notCounted: Array.isArray(c.notCounted)
 				? [...(c.notCounted as string[])]
 				: [...TEAM_KILL_NOT_COUNTED],
+			// off until switched on: it reads the chat, which needs Read chat and the chat terms
+			sorryOn: Array.isArray(c.sorryWords) && c.sorryWords.length > 0,
+			sorryWords: (Array.isArray(c.sorryWords) && c.sorryWords.length
+				? (c.sorryWords as string[])
+				: SORRY_DEFAULTS.words
+			).join(' '),
+			sorryPerMatch: n('sorryPerMatch', SORRY_DEFAULTS.perMatch),
+			sorrySeconds: n('sorrySeconds', SORRY_DEFAULTS.seconds),
+			sorryHint: s('sorryHint', SORRY_DEFAULTS.hint),
+			sorryReply: s('sorryReply', SORRY_DEFAULTS.reply),
+			sorryRefused: s('sorryRefused', SORRY_DEFAULTS.refused),
 			lowAt: n('lowAt', 20),
 			untilFull: b('untilFull', true),
 			fullAt: typeof c.fullAt === 'number' ? c.fullAt : null,
@@ -1145,7 +1171,15 @@
 					warnMessage: f.warnMessage,
 					kickAt: Number(f.kickAt),
 					kickReason: f.kickReason,
-					notCounted: f.notCounted
+					notCounted: f.notCounted,
+					// no words is no sorry; the rest is kept for when it is switched on again
+					// ticked with the box left empty, it says sorry with the usual words
+					sorryWords: f.sorryOn ? f.sorryWords.trim() || SORRY_DEFAULTS.words.join(' ') : '',
+					sorryPerMatch: Number(f.sorryPerMatch),
+					sorrySeconds: Number(f.sorrySeconds),
+					sorryHint: f.sorryHint,
+					sorryReply: f.sorryReply,
+					sorryRefused: f.sorryRefused
 				};
 			case 'kill_rate':
 				return {
@@ -1534,6 +1568,7 @@
 				const left = Array.isArray(c.notCounted)
 					? (c.notCounted as string[])
 					: TEAM_KILL_NOT_COUNTED;
+				const sorry = Array.isArray(c.sorryWords) ? (c.sorryWords as string[]) : [];
 				return [
 					c.warnAt ? `whisper from ${c.warnAt} team kill${c.warnAt === 1 ? '' : 's'}` : '',
 					c.kickAt ? `kick at ${c.kickAt}` : '',
@@ -1542,7 +1577,10 @@
 						? `${left.length} causes not counted`
 						: left.length
 							? `${left.map((x) => notCountedLabel(x)).join(', ')} not counted`
-							: ''
+							: '',
+					sorry.length
+						? `${COMMAND_PREFIX}${sorry[0]} takes one back within ${c.sorrySeconds} s, ${c.sorryPerMatch} a match`
+						: ''
 				]
 					.filter(Boolean)
 					.join(' · ');
@@ -1676,13 +1714,27 @@
 		failing: 'the chat cannot be read right now; votes open again once it can'
 	} as const;
 	const voteWait = (t: TriggerView): keyof typeof VOTE_WAITS | '' =>
-		t.kind !== 'map_vote' || !t.enabled
+		t.kind !== 'map_vote' ? '' : chatWaitOf(t);
+	/** What a rule that reads the chat waits for, '' for nothing (or a rule that is off). */
+	const chatWaitOf = (t: TriggerView): keyof typeof VOTE_WAITS | '' =>
+		!t.enabled
 			? ''
 			: !data.features.chat
 				? 'build'
 				: t.chatWait === 'terms' || t.chatWait === 'failing' || t.chatWait === 'build'
 					? t.chatWait
 					: '';
+	/** What a Team kill limit's sorry waits for: the rule whispers and kicks all the same. */
+	const SORRY_WAITS = {
+		...VOTE_WAITS,
+		failing: 'the chat cannot be read right now; a sorry counts again once it can'
+	} as const;
+	const sorryWait = (t: TriggerView): keyof typeof VOTE_WAITS | '' =>
+		t.kind === 'team_kill' &&
+		Array.isArray(t.config.sorryWords) &&
+		(t.config.sorryWords as string[]).length > 0
+			? chatWaitOf(t)
+			: '';
 </script>
 
 <!-- The tab's two lists, as links: the address says which one shows. The link followed keeps the
@@ -1935,6 +1987,13 @@
 									· {needs(t.kind)}{/if}
 							{/if}
 						</div>
+						{#if sorryWait(t)}
+							<div class="mt-0.5 text-[12px] text-warn">
+								{COMMAND_PREFIX}{(t.config.sorryWords as string[])[0]} waits: {SORRY_WAITS[
+									sorryWait(t) || 'failing'
+								]}
+							</div>
+						{/if}
 					{/if}
 				</div>
 				{#if admin}
@@ -3313,7 +3372,98 @@
 							disabled={!Number(f.kickAt)}
 						/>
 					</fieldset>
-					{@render placeholders('team_kill', [f.warnMessage, f.kickReason])}
+					<fieldset class="space-y-2">
+						<legend class="field-label">Say sorry</legend>
+						<label class="flex items-center gap-2 text-[13px] {sorryCan ? '' : 'text-mist-600'}"
+							><input type="checkbox" bind:checked={f.sorryOn} disabled={!sorryCan && !f.sorryOn} />
+							Players take a team kill back by saying sorry in chat{#if !sorryCan}
+								<span class="text-mist-600">· {sorryNeeds}</span>{/if}</label
+						>
+						{#if f.sorryOn}
+							<div class="space-y-2">
+								<label class="block"
+									><span class="field-label">Words</span><input
+										class="input font-mono"
+										type="text"
+										data-plain
+										bind:value={f.sorryWords}
+										placeholder="sorry sry"
+										autocapitalize="off"
+										spellcheck="false"
+									/>
+									<span class="mt-1 block text-[12px] text-mist-600"
+										>{COMMAND_PREFIX}sorry · up to {SORRY_LIMITS.words} words, letters and digits</span
+									></label
+								>
+								<div class="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[13px]">
+									Up to
+									<input
+										class="input w-16 text-right"
+										type="number"
+										min={SORRY_LIMITS.perMatch.min}
+										max={SORRY_LIMITS.perMatch.max}
+										bind:value={f.sorryPerMatch}
+										aria-label="Team kills taken back a match, at most"
+										required
+									/>
+									a match, within
+									<input
+										class="input w-20 text-right"
+										type="number"
+										min={SORRY_LIMITS.seconds.min}
+										max={SORRY_LIMITS.seconds.max}
+										bind:value={f.sorrySeconds}
+										aria-label="Seconds after the team kill"
+										required
+									/>
+									s of the team kill
+								</div>
+							</div>
+							<label class="block"
+								><span class="field-label">Tell them at each team kill, blank for none</span><input
+									class="input"
+									type="text"
+									bind:value={f.sorryHint}
+									maxlength={MAX_CHAT}
+								/>
+								<span class="mt-1 block text-[12px] text-mist-600"
+									>Alone below the whisper's count, after the whisper from it (one message where
+									both fit), never with the kick. Left off the whisper when that already names {'{command}'}
+									or a sorry word.</span
+								></label
+							>
+							<label class="block"
+								><span class="field-label">Whisper when one is taken back, blank for none</span
+								><input
+									class="input"
+									type="text"
+									bind:value={f.sorryReply}
+									maxlength={MAX_CHAT}
+								/></label
+							>
+							<label class="block"
+								><span class="field-label"
+									>Whisper when none is (too late, or none left), blank for none</span
+								><input
+									class="input"
+									type="text"
+									bind:value={f.sorryRefused}
+									maxlength={MAX_CHAT}
+								/></label
+							>
+							{#if !canChat && (f.sorryHint.trim() || f.sorryReply.trim() || f.sorryRefused.trim())}
+								<p class="text-[12px] text-warn">
+									These whispers need Chat, which your role does not have: leave all three blank.
+								</p>
+							{/if}
+						{/if}
+					</fieldset>
+					{@render placeholders(
+						'team_kill',
+						f.sorryOn
+							? [f.warnMessage, f.kickReason, f.sorryHint, f.sorryReply, f.sorryRefused]
+							: [f.warnMessage, f.kickReason]
+					)}
 					<fieldset class="space-y-1.5 text-[13px]">
 						<legend class="field-label">Not counted</legend>
 						<div class="grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-3">
@@ -3334,7 +3484,26 @@
 					</fieldset>
 					<p class="note">
 						Team kills come from the game's kill feed and are counted per player within each match.
+						{'{count}'} is all of them, those taken back with a sorry too. {'{command}'} is what to type
+						to say sorry, {'{sorries}'} how many a player may take back a match and
+						{'{seconds}'} how soon after a team kill a sorry counts. {'{left}'}, what they have left
+						this match, is said only in the two whispers back; anywhere else it would be kept with
+						the whisper or kick, and say they had said sorry.
 					</p>
+					{#if f.sorryOn}
+						<p class="note">
+							A sorry takes back the player's latest team kill this rule counts, if it came in
+							within the seconds above: for the rest of the match it brings them no nearer the
+							whisper or the kick. A team kill that reaches the kick kicks at once, and no sorry
+							takes it back. One typed before the team kill reaches the panel (the feed sends every
+							couple of seconds) finds nothing to take back. Taken back or not, it stays a team kill
+							everywhere else (Kills tab, match pages, Discord). Nothing a player types is kept, and
+							nothing kept says who said sorry: the panel remembers only how many each player took
+							back this match, in the worker's memory. A worker restart mid-match forgets that, and
+							every team kill of the match counts again. The sorry words are the server's: no Chat
+							command can answer them.
+						</p>
+					{/if}
 				{:else if f.kind === 'kill_rate'}
 					<fieldset class="space-y-1.5 text-[13px]">
 						<legend class="field-label">Flag a player at</legend>
