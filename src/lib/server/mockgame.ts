@@ -110,6 +110,8 @@ interface State {
 	matchId: string;
 	/** when the game process started (ms): what GET /v1/health counts its uptime from */
 	startedAt: number;
+	/** when the switcher under MOCK_SWITCHER last changed sides by themselves */
+	switchedAt: number;
 	/** what GET /v1/feed reports (setMockFeed); null: a feed that is off */
 	feedReport: Record<string, unknown> | null;
 	/** Season 3's chat: the terms version accepted (0: none) and the lines kept for the map on */
@@ -243,6 +245,12 @@ const STARTUP_MAP = { map: 'Kavkazi', experiences: ['Bakurani_KOTH_01'], lightin
 // an AFK watch rule can be watched at work before the match ends and starts every clock again.
 const afkPlayer = () => /^(1|true|yes)$/i.test(process.env.MOCK_AFK || '');
 const AFK_PLAYER = '76561198100000150';
+// With MOCK_SWITCHER=true a new demo server has one more player, who changes sides by themselves
+// every SWITCH_EVERY_MS (to the next faction on the scoreboard), so a Team switch cooldown rule can
+// be watched moving them back.
+const switcher = () => /^(1|true|yes)$/i.test(process.env.MOCK_SWITCHER || '');
+const SWITCHER = '76561198100000151';
+const SWITCH_EVERY_MS = 45_000;
 // The match states the demo's feed reports (match_state events): a new match starts in pre-match,
 // waits there below the minimum under MOCK_PREMATCH, plays, and ends (with match_ended first).
 // Pre-match carries no match id, as on the game: it has none until the world has loaded.
@@ -580,7 +588,8 @@ function seed(name: string): State {
 			mk('QuietStorm', '76561198100000109', 'Manticore', 13, 7, 5000, 33),
 			mk('Dutchie', '76561198100000110', 'Manticore', 10, 10, 3800, 55),
 			mk('Rooikat', '76561198100000111', 'Manticore', 7, 3, 2900, 73),
-			...(afkPlayer() ? [mk('Sleepwalker', AFK_PLAYER, 'Lonestar', 0, 0, 0, 45)] : [])
+			...(afkPlayer() ? [mk('Sleepwalker', AFK_PLAYER, 'Lonestar', 0, 0, 0, 45)] : []),
+			...(switcher() ? [mk('Sidehopper', SWITCHER, 'Valkyra', 4, 4, 1200, 38)] : [])
 		],
 		bans: [
 			{
@@ -673,6 +682,7 @@ function seed(name: string): State {
 		matchState: '',
 		matchId: crypto.randomUUID(),
 		startedAt: STARTED,
+		switchedAt: now,
 		feedReport: null,
 		chat: { accepted: 0, seq: 0, last: 0, lines: [] }
 	};
@@ -880,6 +890,14 @@ function tick(s: State): void {
 		}
 	if (s.factions.some((f) => f.score >= s.scoreCap)) {
 		matchOver(s);
+	}
+	// the switcher under MOCK_SWITCHER changes sides now and then, whoever moved them last
+	const hopper = switcher() ? s.players.find((p) => p.steamId === SWITCHER) : undefined;
+	if (hopper && now - s.switchedAt >= SWITCH_EVERY_MS) {
+		s.switchedAt = now;
+		const at = s.factions.findIndex((f) => f.name === hopper.faction);
+		hopper.faction = s.factions[(at + 1) % s.factions.length].name;
+		log(s, 'INFO', `${hopper.name} switched to ${hopper.faction}`);
 	}
 	// the AFK player under MOCK_AFK neither kills nor is killed
 	const fighting = s.players.filter((p) => p.steamId !== AFK_PLAYER);

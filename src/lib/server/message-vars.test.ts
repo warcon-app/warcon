@@ -255,6 +255,7 @@ describe('the catalogue and the rules’ settings', () => {
 		ping_kick: { reason: 'a' },
 		team_kill: { warnAt: 1, warnMessage: 'a', kickAt: 2, kickReason: 'b' },
 		two_teams: { closedFaction: 'Lonestar', message: 'a' },
+		switch_cooldown: { message: 'a' },
 		kill_distance: { causes: ['Id.Item.Defibrillator.Standard'], action: 'kick', reason: 'a' },
 		seed_reward: { minutes: 30, message: 'a' },
 		afk_protection: { message: 'a', doneMessage: 'b' },

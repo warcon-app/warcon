@@ -18,6 +18,8 @@
 //                or across the org
 //   two_teams    close one faction and move its players to the smaller of the other two
 //                (two-teams.ts)
+//   switch_cooldown  move a player who switches sides back to the side they left, until they have
+//                been on it for the rule's minutes, once it applies in a match (switch-cooldown.ts)
 //   kill_distance  flag, warn, kill, kick or ban a player who kills with a chosen weapon or
 //                vehicle, from further than it reaches or from any distance (kill-distance.ts,
 //                acted on in feed-events.ts)
@@ -166,6 +168,17 @@ import {
 	type TwoTeamsConfig,
 	type TwoTeamsState
 } from './two-teams';
+import {
+	emptySwitchCooldownState,
+	minutesLeft,
+	SWITCH_BACK,
+	SWITCH_BACK_ASK_WINDOW_MS,
+	SWITCH_BACK_MAX_ASKS,
+	switchCooldownSettingsKey,
+	switchCooldownStep,
+	type SwitchCooldownConfig,
+	type SwitchCooldownState
+} from './switch-cooldown';
 import {
 	AFK_REARM_EMPTY_MS,
 	AFK_ROUND,
@@ -386,6 +399,7 @@ const RULE_NEEDS: Record<
 	team_kill: ['players.kick', 'kicks players'],
 	kill_rate: ['players.kick', 'flags players'],
 	two_teams: ['players.move', 'moves players between teams'],
+	switch_cooldown: ['players.move', 'moves players back to their team'],
 	afk_protection: ['players.kill', 'kills players'],
 	name_change: ['players.kick', 'flags or kicks players'],
 	rotation_shuffle: ['config.apply', 'rewrites the rotation in the config document'],
@@ -450,7 +464,10 @@ function ruleAlsoNeeds(kind: TriggerKind, config: unknown): [Capability, string]
 	if (kind === 'afk_watch' && afkWatchWarns(config)) return [['chat.send', 'whispers players']];
 	if (kind === 'bounty' && bountyReward(config) === 'slot')
 		return [['chat.send', 'messages players']];
-	if (kind === 'two_teams' && str((config as Partial<TwoTeamsConfig> | null)?.message))
+	if (
+		(kind === 'two_teams' || kind === 'switch_cooldown') &&
+		str((config as Partial<TwoTeamsConfig | SwitchCooldownConfig> | null)?.message)
+	)
 		return [['chat.send', 'whispers players']];
 	const afk = config as Partial<AfkProtectionConfig> | null;
 	if (kind === 'afk_protection' && (str(afk?.message) || str(afk?.doneMessage)))
@@ -596,7 +613,8 @@ export async function updateTrigger(
 	// as it does when switched on again (below).
 	if (row.kind === 'rotation_shuffle' && body.config !== undefined) set.state = null;
 	// Switched on again, a Team balance rule starts over in the worker (its memory is keyed on this):
-	// who switched sides while it was off is unknown, so whoever is on then counts as placed. Whether
+	// who switched sides while it was off is unknown, so whoever is on then counts as placed (a Team
+	// switch cooldown rule, likewise, takes everyone's side as theirs from then). Whether
 	// it was off is the row's at the write, not the read above, so a switch-off landing between them
 	// still gets its switch-on.
 	// Switched on again, an AFK protection rule starts from what the server shows then: whether it
@@ -605,7 +623,7 @@ export async function updateTrigger(
 	// Switched on again, a Skip map after restart rule acts from the next restart, taking the time
 	// of this save as its start (restart-skip.ts).
 	const switchOn =
-		row.kind === 'two_teams' && set.enabled === true
+		(row.kind === 'two_teams' || row.kind === 'switch_cooldown') && set.enabled === true
 			? sql`CASE WHEN ${triggers.enabled} THEN ${triggers.state} ELSE (${JSON.stringify({ enabledAt: Date.now() })}::text)::jsonb END`
 			: (row.kind === 'afk_protection' ||
 						row.kind === 'restart_skip' ||
@@ -706,6 +724,7 @@ export async function deleteTrigger(
  */
 export const SETTINGS_KEYS: Partial<Record<string, (config: unknown) => string>> = {
 	two_teams: (c) => twoTeamsSettingsKey(c as TwoTeamsConfig),
+	switch_cooldown: (c) => switchCooldownSettingsKey(c as SwitchCooldownConfig),
 	kill_distance: (c) => killDistanceSettingsKey(c as KillDistanceConfig),
 	afk_protection: (c) => afkSettingsKey(c as AfkProtectionConfig),
 	afk_watch: (c) => afkWatchSettingsKey(c as AfkWatchConfig),
@@ -774,6 +793,9 @@ export interface TickContext {
 	restartTimeUtc?: string | null;
 	/** the match that ended between the previous look and this one, or null */
 	matchEnd: MatchEnd | null;
+	/** when the match being played started (ms), as the match history has it; 0 or absent while
+	 *  unknown (the first look after a worker start) */
+	matchStartedAt?: number;
 	/** the first look after the server was out of reach: what happened meanwhile is unknown (a match
 	 *  end in it is not seen) */
 	recovered?: boolean;
@@ -1017,6 +1039,9 @@ export async function evaluateTriggers(
 					break;
 				case 'two_teams':
 					await evalTwoTeams(ctx, row, row.config as TwoTeamsConfig, out, read);
+					break;
+				case 'switch_cooldown':
+					await evalSwitchCooldown(ctx, row, row.config as SwitchCooldownConfig, out, read);
 					break;
 				case 'afk_protection':
 					evalAfkProtection(ctx, row, row.config as AfkProtectionConfig, out);
@@ -1496,18 +1521,61 @@ export const TWO_TEAMS_RESEED_MS = 2 * 60_000;
 export const twoTeamsReseedMs = (playersIntervalMs: number): number =>
 	Math.max(TWO_TEAMS_RESEED_MS, 3 * playersIntervalMs);
 
-/**
- * Players a person moved from the panel or the API lately, by server: a Team balance rule takes
- * the side they were moved to as placed, rather than putting them back as a switcher. Noted where
- * the worker runs the action (gateway-local.ts), so the web's separate process needs no channel.
- */
-const staffMoves = new Map<string, Map<string, { faction: string; at: number }>>();
+/** Who moved a player: a person (from the panel or the API), or a rule of this kind. */
+export type MovedBy = 'person' | 'two_teams' | 'switch_cooldown';
 
-export function noteStaffMove(serverId: string, steamId: string, faction: string, at = Date.now()) {
-	const moves = staffMoves.get(serverId) ?? new Map<string, { faction: string; at: number }>();
+/**
+ * Players the panel moved lately, by server: by a person from the panel or the API, or by a Team
+ * balance or Team switch cooldown rule. Each of those rules takes the side someone else moved a
+ * player to as the player's own, rather than as a switch to undo, so two of them never move one
+ * player back and forth. Noted where the worker runs the action (gateway-local.ts for a person's,
+ * outbox.ts for a rule's, once the game took it), so the web's separate process needs no channel.
+ */
+const staffMoves = new Map<string, Map<string, { faction: string; at: number; by: MovedBy }>>();
+
+export function noteStaffMove(
+	serverId: string,
+	steamId: string,
+	faction: string,
+	at = Date.now(),
+	by: MovedBy = 'person'
+) {
+	const moves =
+		staffMoves.get(serverId) ?? new Map<string, { faction: string; at: number; by: MovedBy }>();
 	for (const [id, m] of moves) if (at - m.at >= TWO_TEAMS_STAFF_MOVE_MS) moves.delete(id);
-	moves.set(steamId, { faction, at });
+	moves.set(steamId, { faction, at, by });
 	staffMoves.set(serverId, moves);
+}
+
+/** The server's moves made lately by anyone but a rule of this kind (it knows its own). */
+function movesByOthers(
+	serverId: string,
+	kind: MovedBy,
+	now: number
+): Map<string, { faction: string; at: number }> | undefined {
+	const noted = staffMoves.get(serverId);
+	if (!noted) return undefined;
+	for (const [id, m] of noted) if (now - m.at >= TWO_TEAMS_STAFF_MOVE_MS) noted.delete(id);
+	if (!noted.size) {
+		staffMoves.delete(serverId);
+		return undefined;
+	}
+	const out = new Map<string, { faction: string; at: number }>();
+	for (const [id, m] of noted) if (m.by !== kind) out.set(id, { faction: m.faction, at: m.at });
+	return out;
+}
+
+/** What a queued move says when someone else moved the player since it was decided. */
+const MOVED_SINCE: Record<MovedBy, string> = {
+	person: 'Moved by hand since.',
+	two_teams: 'Moved by the Team balance rule since.',
+	switch_cooldown: 'Moved back by the Team switch cooldown rule since.'
+};
+
+/** Someone other than a rule of this kind moved the player since `at`: what that says, else null. */
+function movedSince(serverId: string, steamId: string, kind: MovedBy, at: unknown): string | null {
+	const m = staffMoves.get(serverId)?.get(steamId);
+	return m && m.by !== kind && typeof at === 'number' && m.at >= at ? MOVED_SINCE[m.by] : null;
 }
 
 /**
@@ -1534,11 +1602,21 @@ export function twoTeamsMoveVerdict(row: {
 	if (memory.id !== p.mem) return 'No longer wanted by the rule.';
 	if (memory.committedSeq < p.seq) return 'wait';
 	if (p.seq < memory.boundarySeq) return 'A new match began.';
-	const staff = staffMoves.get(row.serverId)?.get(row.steamId);
-	if (staff && typeof p.at === 'number' && staff.at >= p.at) return 'Moved by hand since.';
+	const moved = movedSince(row.serverId, row.steamId, 'two_teams', p.at);
+	if (moved) return moved;
 	if (memory.state.moving.get(row.steamId)?.seq !== p.seq) return 'No longer wanted by the rule.';
 	return 'send';
 }
+
+/**
+ * The most moves a rule asks for at one look of the player list: a few a second of the list's
+ * cadence, so a burst goes out under the listener's limit on requests from one address.
+ */
+const movesPerLook = (playersIntervalMs: number): number =>
+	Math.min(
+		TWO_TEAMS_MAX_MOVES_PER_LOOK,
+		Math.max(1, Math.floor((TWO_TEAMS_MOVES_PER_SECOND * Math.max(playersIntervalMs, 1000)) / 1000))
+	);
 
 async function evalTwoTeams(
 	ctx: TickContext,
@@ -1583,18 +1661,8 @@ async function evalTwoTeams(
 	const open = (ctx.status.scores ?? [])
 		.map((s) => s.name)
 		.filter((f) => f && f !== cfg.closedFaction);
-	const noted = staffMoves.get(ctx.server.id);
-	if (noted) {
-		for (const [id, m] of noted) if (now - m.at >= TWO_TEAMS_STAFF_MOVE_MS) noted.delete(id);
-		if (!noted.size) staffMoves.delete(ctx.server.id);
-	}
-	const perLook = Math.min(
-		TWO_TEAMS_MAX_MOVES_PER_LOOK,
-		Math.max(
-			1,
-			Math.floor((TWO_TEAMS_MOVES_PER_SECOND * Math.max(ctx.playersIntervalMs, 1000)) / 1000)
-		)
-	);
+	const noted = movesByOthers(ctx.server.id, 'two_teams', now);
+	const perLook = movesPerLook(ctx.playersIntervalMs);
 	const newMatch = memory.newMatch;
 	const step = twoTeamsStep(cfg, memory.state, ctx.players, open, now, perLook, {
 		newMatch,
@@ -1679,6 +1747,178 @@ async function evalTwoTeams(
 		: '';
 	// A player left alone is said once, on the look that stops them, whatever else it does.
 	const result = [moving, left].filter(Boolean).join('; ');
+	if (result)
+		out.updates.push({
+			id: row.id,
+			...(n ? { lastFiredAt: ctx.ts } : {}),
+			lastResult: result[0].toUpperCase() + result.slice(1)
+		});
+}
+
+/**
+ * Each Team switch cooldown rule's sides, moves back in flight and when the cooldown began, in this
+ * worker's memory: a restart forgets them, and whoever is on then has their side from then (a
+ * switch within the cooldown after it is moved back; one just before it is not). The memory starts
+ * over (a new `id`) when the rule's settings change, when it is switched on, when the server comes
+ * back from being out of reach, and after twoTeamsReseedMs without a look at the player list. `seq`
+ * counts the looks; `committedSeq` is the last look whose moves were written and `boundarySeq` the
+ * look that last saw a match end, both for delivery (switchBackVerdict). `newMatch` holds a match
+ * end until a look at the player list; `matchStart` is when the match being played started.
+ */
+const switchCooldownMemory = new Map<
+	string,
+	{
+		id: string;
+		key: string;
+		state: SwitchCooldownState;
+		newMatch: boolean;
+		matchStart: number;
+		listedAt: number;
+		seq: number;
+		committedSeq: number;
+		boundarySeq: number;
+	}
+>();
+
+/**
+ * Whether a Team switch cooldown move back may go out now: 'send', 'wait', or why it is dropped. It
+ * goes only while the rule's memory that decided it still holds that decision: the memory starting
+ * over, a match end seen since, a newer decision for the player (a retry), or someone else moving
+ * them since drops it. Until the deciding look has been written here, or while this process has no
+ * memory of the rule yet, it waits (the stale cut-off ends a wait).
+ */
+export function switchBackVerdict(row: {
+	triggerId: string | null;
+	serverId: string;
+	steamId: string | null;
+	params: unknown;
+}): 'send' | 'wait' | string {
+	const p = row.params as { mem?: unknown; seq?: unknown; at?: unknown } | null;
+	if (typeof p?.mem !== 'string' || typeof p.seq !== 'number' || !row.triggerId || !row.steamId)
+		return 'No longer wanted by the rule.';
+	const memory = switchCooldownMemory.get(row.triggerId);
+	if (!memory) return 'wait';
+	if (memory.id !== p.mem) return 'No longer wanted by the rule.';
+	if (memory.committedSeq < p.seq) return 'wait';
+	if (p.seq < memory.boundarySeq) return 'A new match began.';
+	const moved = movedSince(row.serverId, row.steamId, 'switch_cooldown', p.at);
+	if (moved) return moved;
+	if (memory.state.moving.get(row.steamId)?.seq !== p.seq) return 'No longer wanted by the rule.';
+	return 'send';
+}
+
+async function evalSwitchCooldown(
+	ctx: TickContext,
+	row: TriggerRow,
+	cfg: SwitchCooldownConfig,
+	out: Evaluation,
+	read: StatsReader
+) {
+	const now = ctx.ts.getTime();
+	const config = switchCooldownSettingsKey(cfg);
+	// The marker updateTrigger writes when the rule is switched on: it starts over then too.
+	const enabledAt = (row.state as { enabledAt?: number } | null)?.enabledAt ?? null;
+	const memoryKey = `${config}:${enabledAt}`;
+	// The match history's start, never before the game process started: a restart onto the same map,
+	// or one the worker did not see, leaves the match before it open in the history.
+	const startOf = (t: number) => (t ? Math.max(t, ctx.startedAt || 0) : 0);
+	let memory = switchCooldownMemory.get(row.id);
+	if (
+		memory?.key !== memoryKey ||
+		ctx.recovered ||
+		(ctx.playersObserved && now - memory.listedAt > twoTeamsReseedMs(ctx.playersIntervalMs))
+	)
+		switchCooldownMemory.set(
+			row.id,
+			(memory = {
+				id: randomUUID(),
+				key: memoryKey,
+				state: emptySwitchCooldownState(),
+				newMatch: false,
+				matchStart: startOf(ctx.matchStartedAt ?? 0),
+				listedAt: now,
+				seq: 0,
+				committedSeq: 0,
+				boundarySeq: 0
+			})
+		);
+	const seq = ++memory.seq;
+	if (ctx.matchEnd) {
+		memory.newMatch = true;
+		memory.boundarySeq = seq;
+		memory.matchStart = now;
+	} else memory.matchStart = startOf(memory.matchStart || (ctx.matchStartedAt ?? 0));
+	if (!ctx.playersObserved) return;
+	memory.listedAt = now;
+	const teams = (ctx.status.scores ?? []).map((s) => s.name).filter(Boolean);
+	const newMatch = memory.newMatch;
+	const step = switchCooldownStep(
+		cfg,
+		memory.state,
+		ctx.players,
+		teams,
+		ctx.status.scores ?? [],
+		now,
+		// a move back that whispers is two requests to the game: half as many a look
+		Math.max(1, Math.floor(movesPerLook(ctx.playersIntervalMs) / (cfg.message ? 2 : 1))),
+		{
+			newMatch,
+			matchStart: memory.matchStart,
+			seq,
+			moved: movesByOthers(ctx.server.id, 'switch_cooldown', now)
+		}
+	);
+	const kept = memory;
+	const stats = await statsFor(
+		read,
+		step.moves.map((m) => ({ steamId: m.steamId, text: cfg.message }))
+	);
+	for (const m of step.moves) {
+		const player = ctx.players.find((p) => p.steamId === m.steamId)!;
+		const minutes = minutesLeft(m.leftMs);
+		out.intents.push({
+			trigger: row,
+			action: SWITCH_BACK,
+			params: {
+				steamId: m.steamId,
+				name: m.name,
+				faction: m.to,
+				from: m.from,
+				message: cfg.message
+					? renderTemplate(
+							cfg.message,
+							vars(ctx, player, statsOf(stats, m.steamId), { team: m.to, minutes }),
+							MAX_CHAT
+						)
+					: '',
+				rule: config,
+				mem: kept.id,
+				seq,
+				at: now,
+				on: enabledAt
+			},
+			target: m.steamId,
+			okMessage: `Moved ${m.name} back to ${m.to}.`,
+			detail: { name: m.name, from: m.from, to: m.to, minutes },
+			steamId: m.steamId,
+			dedupeKey: key(row, m.steamId, kept.id, seq)
+		});
+	}
+	// The memory moves on only once this look's moves are queued: a look that fails before then, or
+	// whose write fails, is decided again at the next one, rather than remembered as asked.
+	(out.afterCommit ??= []).push(() => {
+		kept.state = step.state;
+		kept.committedSeq = seq;
+		if (newMatch) kept.newMatch = false;
+	});
+	const n = step.moves.length;
+	const moving =
+		n === 1 ? `Moving ${step.moves[0].name} back` : n ? `Moving ${n} players back` : '';
+	const left = step.stopped.length
+		? `left ${step.stopped.map((p) => `${p.name} on ${p.faction}`).join(', ')}: moved back ${SWITCH_BACK_MAX_ASKS} times in ${SWITCH_BACK_ASK_WINDOW_MS / 60_000} min without staying`
+		: '';
+	const began = step.began && cfg.from !== 'start' ? 'cooldown on for the rest of the match' : '';
+	const result = [moving, left, began].filter(Boolean).join('; ');
 	if (result)
 		out.updates.push({
 			id: row.id,
@@ -2313,6 +2553,7 @@ export function forgetRuleMemory(): void {
 	matchHeld.clear();
 	seedState.clear();
 	twoTeamsMemory.clear();
+	switchCooldownMemory.clear();
 	staffMoves.clear();
 	afkEmpty.clear();
 	afkWatchMemory.clear();
@@ -2904,6 +3145,12 @@ export async function dryRun(
 	if (kind === 'two_teams') {
 		result.notes.push(
 			'Faction moves are not kept in the session history, so there is nothing to replay. Switch on Watch only to see live what the rule would move, under Actions, without moving anyone.'
+		);
+		return result;
+	}
+	if (kind === 'switch_cooldown') {
+		result.notes.push(
+			'Faction switches are not kept in the session history, so there is nothing to replay; the rule acts live when a player switches sides within the cooldown.'
 		);
 		return result;
 	}

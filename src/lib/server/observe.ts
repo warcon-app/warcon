@@ -127,6 +127,8 @@ export interface ServerMemory {
 	riskWaitNoted: boolean;
 	/** the previous look at the match (map, scores, clock); null until one is remembered */
 	lastMatch: MatchLook | null;
+	/** when the open match of the history started (ms), as the last match stage read it; 0 unknown */
+	matchStartedAt: number;
 	/** the last match state the feed reported (match-feed.ts), seeded from server_live */
 	matchState: MatchStateView | null;
 	/** the feed's result of the match in progress, held for the look that sees the match end */
@@ -222,6 +224,7 @@ export function memoryFor(server: ServerRow, org: OrgRow): ServerMemory {
 			riskKickedAt: new Map(),
 			riskWaitNoted: false,
 			lastMatch: null,
+			matchStartedAt: 0,
 			matchState: null,
 			feedEnd: null,
 			closed: null,
@@ -415,6 +418,7 @@ export function forgetRemembered(): void {
 	for (const m of registry.values()) {
 		m.presence = newPresence();
 		m.lastMatch = null;
+		m.matchStartedAt = 0;
 		m.feedEnd = null;
 		m.closed = null;
 		// the feed's last state, read again from what the web wrote meanwhile
@@ -732,6 +736,7 @@ export async function observeServer(env: Env, m: ServerMemory, kinds: ObserveKin
 						startedAt: m.startedAt,
 						restartTimeUtc: m.identity.restartTimeUtc,
 						matchEnd,
+						matchStartedAt: m.matchStartedAt,
 						recovered: wasOffline,
 						// the lines the match stage will write, for the broadcast's {mvp} and {top}: said to
 						// the server, so each player under the name the others saw
@@ -1153,10 +1158,14 @@ async function reconcileMatch(
 			lighting: m.status!.lighting,
 			peakPlayers: m.status!.playerCount
 		});
-	} else if (m.status!.playerCount > current.peakPlayers) {
-		await db
-			.update(matches)
-			.set({ peakPlayers: m.status!.playerCount })
-			.where(eq(matches.id, current.id));
+		// for the rules that count a match's minutes (a Team switch cooldown's start)
+		m.matchStartedAt = startedAt.getTime();
+	} else {
+		m.matchStartedAt = current.startedAt.getTime();
+		if (m.status!.playerCount > current.peakPlayers)
+			await db
+				.update(matches)
+				.set({ peakPlayers: m.status!.playerCount })
+				.where(eq(matches.id, current.id));
 	}
 }

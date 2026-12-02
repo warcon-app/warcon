@@ -36,6 +36,7 @@
 	import { watchLive } from '$lib/live';
 	import { COMMAND_KINDS, FEED_KINDS, RULE_KINDS } from '$lib/rule-kinds';
 	import { MAP_VOTE_DEFAULTS, MAP_VOTE_LIMITS, MAP_VOTE_MENU_TOKEN } from '$lib/map-vote';
+	import { SWITCH_COOLDOWN_DEFAULTS, SWITCH_COOLDOWN_MAX } from '$lib/switch-cooldown';
 	import { DEFAULT_SCORE_CAP } from '$lib/match';
 	import {
 		COMMAND_PREFIX,
@@ -632,6 +633,9 @@
 		maxKills: number;
 		headshotPct: number;
 		headshotMinKills: number;
+		/** when a Team switch cooldown starts in each match, and the score it starts at */
+		cooldownFrom: 'start' | 'score' | 'time';
+		startScore: number;
 		closedFaction: string;
 		teamNames: Record<string, string>;
 		balance: boolean;
@@ -940,6 +944,8 @@
 			maxKills: n('maxKills', 25),
 			headshotPct: n('headshotPct', 70),
 			headshotMinKills: n('headshotMinKills', 15),
+			cooldownFrom: c.from === 'score' || c.from === 'time' ? c.from : 'start',
+			startScore: n('score', SWITCH_COOLDOWN_DEFAULTS.score),
 			closedFaction: s('closedFaction', ''),
 			teamNames:
 				c.names && typeof c.names === 'object' ? { ...(c.names as Record<string, string>) } : {},
@@ -1180,6 +1186,15 @@
 					clans: f.clans,
 					exempt: f.exempt.split(/[\s,]+/).filter(Boolean),
 					watchOnly: f.watchOnly
+				};
+			case 'switch_cooldown':
+				return {
+					from: f.cooldownFrom,
+					score: Number(f.startScore),
+					afterMinutes: Number(f.afterMinutes),
+					minutes: Number(f.minutes),
+					message: f.message,
+					exempt: f.exempt.split(/[\s,]+/).filter(Boolean)
 				};
 			case 'afk_protection':
 				return {
@@ -1586,6 +1601,22 @@
 					c.balance ? `sides within ${c.gap ?? 3}${c.clans ? ', clans together' : ''}` : '',
 					exempt ? `${exempt} never moved` : '',
 					names.length ? names.join(', ') : '',
+					c.message ? 'with a whisper' : ''
+				]
+					.filter(Boolean)
+					.join(' · ');
+			}
+			case 'switch_cooldown': {
+				const exempt = Array.isArray(c.exempt) ? c.exempt.length : 0;
+				return [
+					`${c.minutes} min on a side before a switch`,
+					c.from === 'score'
+						? `once a side reaches ${c.score}`
+						: c.from === 'time'
+							? `after minute ${c.afterMinutes} of a match`
+							: 'from the start of a match',
+					'a switch sooner is moved back',
+					exempt ? `${exempt} never moved` : '',
 					c.message ? 'with a whisper' : ''
 				]
 					.filter(Boolean)

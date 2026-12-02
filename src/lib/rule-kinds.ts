@@ -142,6 +142,13 @@ export const RULE_KINDS: { kind: TriggerKind; group: RuleGroup; label: string; b
 		blurb: 'Keep the sides even, and close a faction to play two teams.'
 	},
 	{
+		kind: 'switch_cooldown',
+		group: 'Server',
+		label: 'Team switch cooldown',
+		blurb:
+			'Keep players on a side for a few minutes before they may switch: from the match start, a score or a time, a switch sooner is moved back.'
+	},
+	{
 		kind: 'empty_reset',
 		group: 'Server',
 		label: 'Empty-server map reset',
@@ -190,7 +197,8 @@ export const RULE_KINDS: { kind: TriggerKind; group: RuleGroup; label: string; b
  * name over the other's, two Skip map after restart rules would end the match twice, two Weather
  * cycle rules would each change the weather on a clock of their own, two Staff call rules would
  * split one server's words for calling staff between them, two Map vote rules would each put their
- * own winner next. The picker opens the one a server has.
+ * own winner next, two Team switch cooldown rules would each move a switcher back. The picker opens
+ * the one a server has.
  */
 export const ONE_PER_SERVER: TriggerKind[] = [
 	'seed_reward',
@@ -202,7 +210,8 @@ export const ONE_PER_SERVER: TriggerKind[] = [
 	'restart_skip',
 	'weather_cycle',
 	'staff_call',
-	'map_vote'
+	'map_vote',
+	'switch_cooldown'
 ];
 
 /**
