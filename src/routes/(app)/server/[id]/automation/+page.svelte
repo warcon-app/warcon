@@ -274,7 +274,9 @@
 														? 'vote'
 														: action === 'map_vote'
 															? 'next map'
-															: action;
+															: action === 'switch_back'
+																? 'move back'
+																: action;
 	const label = (kind: TriggerKind) => KINDS.find((k) => k.kind === kind)?.label ?? kind;
 	const blurb = (kind: TriggerKind) => KINDS.find((k) => k.kind === kind)?.blurb ?? '';
 	/** Why a kind cannot run on this server yet, or '' when it can. */
@@ -343,6 +345,10 @@
 				return canConfig
 					? ''
 					: 'Saving needs the Config & settings capability as well as Automation: the rule writes the server name in the config document.';
+			case 'switch_cooldown':
+				return canMove
+					? ''
+					: 'Saving needs the Move capability as well as Automation: the rule moves players back to their team.';
 			default:
 				return '';
 		}
@@ -362,6 +368,8 @@
 	/** a chat rule has the panel read what players type, which is for those who may read it */
 	let canReadChat = $derived(can(data.server.caps, 'chat.read'));
 	let canKill = $derived(can(data.server.caps, 'players.kill'));
+	/** a Team switch cooldown rule moves players back to their team */
+	let canMove = $derived(can(data.server.caps, 'players.move'));
 	let canBanHere = $derived(can(data.server.caps, 'bans.manage'));
 	/** a Rotation shuffle rule rewrites the rotation in the config document */
 	let canConfig = $derived(can(data.server.caps, 'config.apply'));
@@ -462,11 +470,13 @@
 							? 'Needs a Steam key'
 							: kind === 'seed_reward'
 								? 'Needs Reserved slots'
-								: kind === 'rotation_shuffle' || kind === 'live_name'
-									? 'Needs Config & settings'
-									: kind === 'empty_reset' || kind === 'restart_skip' || kind === 'weather_cycle'
-										? 'Needs Match control'
-										: '';
+								: kind === 'switch_cooldown'
+									? 'Needs Move'
+									: kind === 'rotation_shuffle' || kind === 'live_name'
+										? 'Needs Config & settings'
+										: kind === 'empty_reset' || kind === 'restart_skip' || kind === 'weather_cycle'
+											? 'Needs Match control'
+											: '';
 	/** A Bounty rule's texts until they are written: a slot is named, an announcement-only rule asks. */
 	const bountyTexts = (reward: 'slot' | 'none') =>
 		reward === 'slot'
@@ -838,9 +848,11 @@
 							? 'Thanks for seeding {server}, {name}: you have a reserved slot until {until}.'
 							: kind === 'two_teams'
 								? 'You have been placed on {team}.'
-								: kind === 'afk_protection'
-									? 'Seeding: everyone was respawned so the idle kick spares you. {players} of {goal} on.'
-									: 'Welcome to {server}, {name}! Read the rules with /rules.'
+								: kind === 'switch_cooldown'
+									? SWITCH_COOLDOWN_DEFAULTS.message
+									: kind === 'afk_protection'
+										? 'Seeding: everyone was respawned so the idle kick spares you. {players} of {goal} on.'
+										: 'Welcome to {server}, {name}! Read the rules with /rules.'
 			),
 			onlyFirstVisit: b('onlyFirstVisit', false),
 			afterFaction: b('afterFaction', false),
@@ -862,7 +874,10 @@
 						: 1
 			),
 			maxPlayers: typeof c.maxPlayers === 'number' ? c.maxPlayers : null,
-			afterMinutes: n('afterMinutes', 20),
+			afterMinutes: n(
+				'afterMinutes',
+				kind === 'switch_cooldown' ? SWITCH_COOLDOWN_DEFAULTS.afterMinutes : 20
+			),
 			cooldownMinutes: n('cooldownMinutes', 30),
 			vacBans: b('vacBans', true),
 			gameBans: b('gameBans', false),
@@ -917,7 +932,14 @@
 			lowAt: n('lowAt', 20),
 			untilFull: b('untilFull', true),
 			fullAt: typeof c.fullAt === 'number' ? c.fullAt : null,
-			minutes: n('minutes', kind === 'afk_watch' ? 15 : 60),
+			minutes: n(
+				'minutes',
+				kind === 'afk_watch'
+					? 15
+					: kind === 'switch_cooldown'
+						? SWITCH_COOLDOWN_DEFAULTS.minutes
+						: 60
+			),
 			// a new AFK watch rule warns first
 			warnMinutes: n('warnMinutes', 10),
 			windowDays: n('windowDays', 7),
@@ -2086,7 +2108,7 @@
 				>
 				name{r.fires === 1 ? '' : 's'}</span
 			>
-		{:else if r.kind === 'afk_watch'}
+		{:else if r.kind === 'afk_watch' || r.kind === 'switch_cooldown'}
 			<span>Nothing to replay</span>
 		{:else if r.kind === 'chat_command' || r.kind === 'staff_call'}
 			<span>What it would send</span>
@@ -3296,6 +3318,106 @@
 							minutes pass. Players are never moved between the open sides.
 						{/if}
 						One rule per server.
+					</p>
+				{:else if f.kind === 'switch_cooldown'}
+					<fieldset class="space-y-2 text-[13px]">
+						<legend class="field-label">Cooldown</legend>
+						<div class="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+							A player stays on a side for
+							<input
+								class="input w-20 text-right"
+								type="number"
+								min="1"
+								max={SWITCH_COOLDOWN_MAX.minutes}
+								bind:value={f.minutes}
+								aria-label="Stays on a side for, minutes"
+								required
+							/>
+							minutes before they may switch
+						</div>
+						<p class="text-[12px] text-mist-600">
+							Counted from when they took the side, or from when the cooldown starts if that is
+							later. A switch sooner is moved back. A player's first pick in a match is no switch.
+						</p>
+					</fieldset>
+					<fieldset class="space-y-1.5 text-[13px]">
+						<legend class="field-label">Starts in each match</legend>
+						<label class="flex items-center gap-2"
+							><input type="radio" value="start" bind:group={f.cooldownFrom} /> From the start</label
+						>
+						<div class="flex flex-wrap items-center gap-2">
+							<label class="flex items-center gap-2"
+								><input type="radio" value="score" bind:group={f.cooldownFrom} /> Once a side reaches</label
+							>
+							<input
+								class="input w-20 text-right"
+								type="number"
+								min="1"
+								max={SWITCH_COOLDOWN_MAX.score}
+								bind:value={f.startScore}
+								aria-label="Starts once a side reaches, points"
+								disabled={f.cooldownFrom !== 'score'}
+								required={f.cooldownFrom === 'score'}
+							/>
+							points
+						</div>
+						<div class="flex flex-wrap items-center gap-2">
+							<label class="flex items-center gap-2"
+								><input type="radio" value="time" bind:group={f.cooldownFrom} /> After</label
+							>
+							<input
+								class="input w-20 text-right"
+								type="number"
+								min="1"
+								max={SWITCH_COOLDOWN_MAX.afterMinutes}
+								bind:value={f.afterMinutes}
+								aria-label="Starts after, minutes of the match"
+								disabled={f.cooldownFrom !== 'time'}
+								required={f.cooldownFrom === 'time'}
+							/>
+							minutes of the match
+						</div>
+						<p class="text-[12px] text-mist-600">
+							Until then players switch freely; once it starts, it holds until the match ends. A
+							match's minutes count from when the panel saw it begin, as on the Matches tab, or from
+							the game's last restart if that is later. To let everyone switch freely, switch the
+							rule off.
+						</p>
+					</fieldset>
+					<fieldset class="space-y-2">
+						<legend class="field-label">Whisper with the move back (optional)</legend>
+						<input
+							class="input"
+							type="text"
+							bind:value={f.message}
+							maxlength={MAX_CHAT}
+							aria-label="Whisper with the move back"
+						/>
+						{@render placeholders('switch_cooldown', [f.message])}
+						<p class="text-[12px] text-mist-600">
+							{'{team}'} is the side they are back on, {'{minutes}'} the minutes before they may switch.
+							Empty sends nothing.
+						</p>
+					</fieldset>
+					<fieldset class="space-y-2">
+						<legend class="field-label">Never move (optional)</legend>
+						<textarea
+							class="input font-mono text-[12.5px]"
+							rows="3"
+							data-plain
+							bind:value={f.exempt}
+							aria-label="SteamIDs never moved, one per line"
+							placeholder="SteamID64, one per line"></textarea>
+						<p class="text-[12px] text-mist-600">
+							Staff who switch sides themselves. Up to {SWITCH_COOLDOWN_MAX.exempt}. A move made
+							from the Players tab, or by a Team balance rule, is never moved back.
+						</p>
+					</fieldset>
+					<p class="note">
+						Moves back go out a few at a time as the player list refreshes, without killing the
+						player. A player who keeps switching is moved back every time; one moved back three
+						times in ten minutes without staying is left where they are. A new match starts everyone
+						over. One rule per server.
 					</p>
 				{:else if f.kind === 'team_kill'}
 					<fieldset class="space-y-2">
