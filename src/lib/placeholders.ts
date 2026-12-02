@@ -113,11 +113,12 @@ export const MESSAGE_RULES: Readonly<Partial<Record<TriggerKind, MessageRule>>> 
 		kept: true
 	},
 	// a reply to a word a player typed in chat: this server's words, how many are on each side, the
-	// map up next and the maps in turn, the player's place on this server's board and its first three,
-	// and their place on the board of every server of the organisation
+	// map up next with its weather and game mode (as the organisation calls them) and the maps in
+	// turn, the player's place on this server's board and its first three, and their place on the
+	// board of every server of the organisation
 	chat_command: {
 		fields: ['replies'],
-		own: ['commands', 'teams', 'next_map', 'rotation', 'rank', 'top'],
+		own: ['commands', 'teams', 'next_map', 'next_weather', 'next_mode', 'rotation', 'rank', 'top'],
 		ownOrg: ['org_rank'],
 		player: true
 	},

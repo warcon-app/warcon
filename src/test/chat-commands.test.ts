@@ -23,6 +23,7 @@ import {
 	auditLog,
 	matches,
 	matchPlayers,
+	orgChatNames,
 	organizations,
 	orgRoles,
 	outbox,
@@ -33,10 +34,11 @@ import {
 } from '$lib/server/db/schema';
 import { acquireOrRenew, releaseOwnership } from '$lib/server/leadership';
 import { forgetMemory, memoryFor, observeServer, type ServerMemory } from '$lib/server/observe';
-import { chatMemoryOf, forgetChat, orgLadderOf } from '$lib/server/chat-look';
+import { chatMemoryOf, forgetChat, orgLadderOf, orgNamesOf } from '$lib/server/chat-look';
 import { killsLadder, rankOf } from '$lib/server/leaderboards';
 import { placeOnLadder } from '$lib/leaderboard';
 import { CHAT_SENDS_PER_LOOK } from '$lib/server/chat-rules';
+import { noteRotationWritten } from '$lib/server/map-vote';
 import { WardogsClient } from '$lib/server/rcon';
 import { invalidateTriggers } from '$lib/server/triggers';
 import { encryptSecret } from '$lib/server/crypto';
@@ -185,8 +187,13 @@ describe.skipIf(!hasTestDb)('Chat rules, live', () => {
 						enabled: true,
 						mode: 'ordered',
 						entries: [
-							{ map: 'Kavkazi', experiences: [], status: 'now' },
-							{ map: 'Russia', experiences: [], status: 'next' },
+							{ map: 'Kavkazi', experiences: [], lighting: 'DayClear', status: 'now' },
+							{
+								map: 'Russia',
+								experiences: ['Moscow_KOTH_01', 'KOTH_LimitedGear'],
+								lighting: 'DayLateRain',
+								status: 'next'
+							},
 							{ map: 'Europe', experiences: [] }
 						]
 					});
@@ -723,6 +730,127 @@ describe.skipIf(!hasTestDb)('Chat rules, live', () => {
 		say(w, C, '!next');
 		await look(m);
 		expect(g.rotationReads).toBe(2);
+		// a rule rewrote the rotation (a vote's winner put next): read again at once, then not
+		noteRotationWritten(w.server.id);
+		say(w, A, '!next');
+		await look(m);
+		expect(g.rotationReads).toBe(3);
+		say(w, B, '!next');
+		await look(m);
+		expect(g.rotationReads).toBe(3);
+	});
+
+	test("the weather and mode up next in the organisation's names, read once a minute, never another's", async () => {
+		const w = await seedWorld(env);
+		const m = await memoryOf(w);
+		const g = game(w.server.id);
+		const name = async (orgId: string, who: SessionUser | null, chatNames: unknown) => {
+			const res = await callApi(await route('PATCH', 'api/orgs/[id]'), who, {
+				method: 'PATCH',
+				params: { id: orgId },
+				body: { chatNames }
+			});
+			expect([res.status, res.message]).toEqual([200, '']);
+		};
+		// another organisation's owner names the same rain otherwise
+		await name(w.otherOrg.id, w.users.outsider, { weather: { DayLateRain: 'Pluie' } });
+		await rule(w, 'chat_command', {
+			command: 'next',
+			replies: 'Up next: {next_map}, {next_weather}, {next_mode}',
+			cooldownSeconds: 0
+		});
+		await rule(w, 'chat_command', {
+			command: 'map',
+			replies: 'Up next: {next_map}',
+			cooldownSeconds: 0
+		});
+		await look(m);
+		// a reply that says no weather or mode reads no names
+		say(w, A, '!map');
+		await look(m);
+		expect(g.whispers.at(-1)).toEqual([A, 'Up next: Sabatulo']);
+		expect(orgNamesOf(w.org.id)).toBeUndefined();
+		// none of its own: the game's
+		say(w, A, '!next');
+		await look(m);
+		expect(g.whispers.at(-1)).toEqual([A, 'Up next: Sabatulo, Day Late Rain, Limited Gear']);
+		expect(orgNamesOf(w.org.id)).toBeDefined();
+		// its owner names them: replies take them within the minute
+		await name(w.org.id, w.users.owner, {
+			weather: { DayLateRain: 'Lluvia' },
+			modes: { KOTH: 'Rey de la Colina' },
+			modifiers: { KOTH_LimitedGear: 'Equipo limitado' }
+		});
+		say(w, B, '!next');
+		await look(m);
+		expect(g.whispers.at(-1)).toEqual([B, 'Up next: Sabatulo, Day Late Rain, Limited Gear']);
+		orgNamesOf(w.org.id)!.at -= 61_000;
+		later(w.server.id, 61_000, { reads: false });
+		say(w, B, '!next');
+		say(w, C, '!next');
+		await look(m);
+		const spanish = 'Up next: Sabatulo, Lluvia, Equipo limitado';
+		expect(g.whispers.slice(-2)).toEqual([
+			[B, spanish],
+			[C, spanish]
+		]);
+		expect(g.whispers.flat().join(' ')).not.toContain('Pluie');
+		// the other organisation's server, read in the same minute: its own names
+		const them = { ...w, org: { ...w.otherOrg, name: '' }, server: w.otherOrgServer } as World;
+		const mt = await memoryOf(them);
+		const made = await save(
+			them,
+			'chat_command',
+			{ command: 'next', replies: 'Up next: {next_weather}, {next_mode}', cooldownSeconds: 0 },
+			{ who: w.users.outsider, serverId: w.otherOrgServer.id }
+		);
+		expect([made.status, made.message]).toEqual([201, '']);
+		await look(mt);
+		say(them, A, '!next');
+		await look(mt);
+		expect(game(w.otherOrgServer.id).whispers.at(-1)).toEqual([A, 'Up next: Pluie, Limited Gear']);
+		say(w, C, '!next');
+		await look(m);
+		expect(g.whispers.at(-1)).toEqual([C, spanish]);
+	});
+
+	test("names that cannot be read: the game's for that minute, then the organisation's", async () => {
+		const w = await seedWorld(env);
+		const m = await memoryOf(w);
+		const g = game(w.server.id);
+		await env.db
+			.insert(orgChatNames)
+			.values({ orgId: w.org.id, names: { weather: { daylaterain: 'Lluvia' } } });
+		await rule(w, 'chat_command', {
+			command: 'next',
+			replies: '{next_map}: {next_weather}',
+			cooldownSeconds: 0
+		});
+		await look(m);
+		const warn = spyOn(console, 'warn').mockImplementation(() => {});
+		await env.sql`ALTER TABLE org_chat_names RENAME TO org_chat_names_away`;
+		try {
+			say(w, A, '!next');
+			await look(m);
+			expect(g.whispers.at(-1)).toEqual([A, 'Sabatulo: Day Late Rain']);
+			expect(warn.mock.calls.map((c) => String(c[0]))[0]).toStartWith(
+				'[warcon] chat rules, the names in chat of organisation'
+			);
+		} finally {
+			await env.sql`ALTER TABLE org_chat_names_away RENAME TO org_chat_names`;
+			warn.mockRestore();
+		}
+		// readable again, but the failed read stands its minute
+		say(w, B, '!next');
+		await look(m);
+		expect(g.whispers.at(-1)).toEqual([B, 'Sabatulo: Day Late Rain']);
+		orgNamesOf(w.org.id)!.at -= 61_000;
+		say(w, C, '!next');
+		await look(m);
+		expect(g.whispers.at(-1)).toEqual([C, 'Sabatulo: Lluvia']);
+		// a new period of ownership forgets them
+		forgetChat();
+		expect(orgNamesOf(w.org.id)).toBeUndefined();
 	});
 
 	test('a place across the organisation: every server of it, never another organisation’s, in a whisper only', async () => {

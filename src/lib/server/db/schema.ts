@@ -266,6 +266,22 @@ export const orgSavedMessages = pgTable('org_saved_messages', {
 });
 
 /**
+ * An org's names in chat ($lib/chat-names): what its servers' rules call each weather, game mode
+ * and modifier in game, written by its owners. No row means the game's names. A row of its own, as
+ * the saved messages, off the organisations row the worker's roster reads.
+ */
+export const orgChatNames = pgTable('org_chat_names', {
+	orgId: text('org_id')
+		.primaryKey()
+		.references(() => organizations.id, { onDelete: 'cascade' }),
+	/** ChatNames: { weather, modes, modifiers }, each by id in lower case */
+	names: jsonb('names').notNull(),
+	updatedAt: ts('updated_at').notNull().defaultNow(),
+	/** who saved them last; null once that account is deleted */
+	updatedBy: text('updated_by').references(() => user.id, { onDelete: 'set null' })
+});
+
+/**
  * An org's map sets ($lib/map-sets): rotations saved under a name by its owners, which a server's
  * Map rotation tab loads in place of its rotation. A row per set, so saving one from a server's
  * tab never rewrites the others. Names are unique in the org, ignoring case.

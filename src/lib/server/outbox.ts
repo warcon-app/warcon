@@ -41,10 +41,13 @@ import { killAndTell, RULE_KILL, RULE_KILL_MAX_AGE_MS } from './rule-kill';
 import { ROTATION_SHUFFLE, shuffleOnServer } from './rotation-shuffle';
 import { RESTART_SKIP, skipStartupMap } from './restart-skip';
 import { changeWeather, lightingName, WEATHER_CYCLE } from './weather-cycle';
+import { chatNamesFor } from './chat-names';
+import { NO_CHAT_NAMES, type ChatNames } from '$lib/chat-names';
 import {
 	applyVoteOnServer,
 	MAP_VOTE,
 	MAP_VOTE_OPEN,
+	noteRotationWritten,
 	openVoteOnServer,
 	type MatchNow
 } from './map-vote';
@@ -565,7 +568,7 @@ async function deliverOne(env: Env, row: OutboxRow): Promise<'held' | 'refused' 
 				if (!isOwner()) throw new LostOwnership();
 				const client = await WardogsClient.forServer(env, m!.server);
 				noteMoveSent(row);
-				return execute(client, row);
+				return execute(client, row, () => voteNames(env, m!.server.orgId));
 			},
 			settings().outboxLeaseMs
 		);
@@ -1001,12 +1004,34 @@ async function afkRound(
 	return { message: `${parts.join(' · ')}.`, ...(retryAfterMs ? { retryAfterMs } : {}) };
 }
 
+/**
+ * The organisation's names for the weather and modes a vote offers. A read that fails leaves the
+ * game's: the names are words in chat, never a reason for a vote not to open.
+ */
+async function voteNames(env: Env, orgId: string): Promise<ChatNames> {
+	try {
+		return await chatNamesFor(env, orgId);
+	} catch (err) {
+		console.warn('[warcon] names in chat for a map vote:', forLog(err));
+		return NO_CHAT_NAMES;
+	}
+}
+
 /** Runs the row's action; "empty_reset" decides between a rotation edit and a direct change. */
-async function execute(client: WardogsClient, row: OutboxRow): Promise<unknown> {
+async function execute(
+	client: WardogsClient,
+	row: OutboxRow,
+	names: () => Promise<ChatNames>
+): Promise<unknown> {
 	const params = (row.params as Record<string, unknown>) ?? {};
 	if (row.action === AFK_ROUND) return afkRound(client, params, memoryOf(row.serverId));
 	if (row.action === RULE_KILL) return killAndTell(client, params);
-	if (row.action === ROTATION_SHUFFLE) return shuffleOnServer(client, params);
+	if (row.action === ROTATION_SHUFFLE)
+		try {
+			return await shuffleOnServer(client, params);
+		} finally {
+			noteRotationWritten(row.serverId);
+		}
 	if (row.action === RESTART_SKIP) {
 		// Nothing to skip (the rotation has the map, say) is kept as skipped, with no audit row.
 		const r = await skipStartupMap(client, params);
@@ -1029,10 +1054,16 @@ async function execute(client: WardogsClient, row: OutboxRow): Promise<unknown> 
 					cap: s.scoreCap ?? DEFAULT_SCORE_CAP
 				}
 			: null;
-		const r =
-			row.action === MAP_VOTE_OPEN
-				? await openVoteOnServer(client, row.serverId, params, match)
-				: await applyVoteOnServer(client, params, match);
+		let r;
+		if (row.action === MAP_VOTE_OPEN)
+			r = await openVoteOnServer(client, row.serverId, params, match, Date.now, names);
+		else
+			try {
+				r = await applyVoteOnServer(client, params, match);
+			} finally {
+				// written, or perhaps written before a step failed: Chat commands read it afresh
+				noteRotationWritten(row.serverId);
+			}
 		if (r.skipped) throw new Skipped(r.message);
 		return r;
 	}

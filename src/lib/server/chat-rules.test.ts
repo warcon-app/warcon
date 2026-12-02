@@ -5,6 +5,7 @@ import { describe, expect, test } from 'bun:test';
 import { MAX_CHAT } from '$lib/chat';
 import type { ChatLine } from '$lib/chat-read';
 import { STAFF_CALL_DEFAULTS } from '$lib/chat-commands';
+import { cleanChatNames } from '$lib/chat-names';
 import { MESSAGE_RULES, placeholdersFor, unfilled } from '$lib/placeholders';
 import {
 	CHAT_KINDS,
@@ -570,13 +571,78 @@ describe('a Chat command’s own placeholders', () => {
 			{ map: 'Kavkazi', denied: false },
 			{ map: 'Europe', denied: true }
 		];
-		expect(rotationVars(entries, 1)).toEqual({
+		expect(rotationVars(entries, 1)).toMatchObject({
 			next_map: 'Sabatulo',
 			rotation: 'Bakurani, Sabatulo'
 		});
 		expect(rotationVars(entries, -1).next_map).toBe('…');
 		expect(rotationVars(entries, 9).next_map).toBe('…');
-		expect(rotationVars([], 0)).toEqual({ next_map: '…', rotation: '…' });
+		expect(rotationVars([], 0)).toEqual({
+			next_map: '…',
+			next_weather: '…',
+			next_mode: '…',
+			rotation: '…'
+		});
+	});
+
+	test('{next_weather} and {next_mode}: the entry up next, as the organisation calls them', () => {
+		const entries = [
+			{ map: 'Kavkazi', lighting: 'DayClear', experiences: ['Bakurani_KOTH_01'] },
+			{
+				map: 'Russia',
+				lighting: 'DayLateRain',
+				experiences: ['Moscow_KOTH_01', 'KOTH_InfantryOnly', 'KOTH_LimitedGear', 'LimitedGear']
+			},
+			{ map: 'Europe', lighting: 'None', experiences: [] },
+			{ map: 'NorthAmerica', experiences: ['KOTH_Hardcore'] }
+		];
+		// the game's names
+		expect(rotationVars(entries, 1)).toEqual({
+			next_map: 'Sabatulo',
+			next_weather: 'Day Late Rain',
+			next_mode: 'Infantry Only + Limited Gear',
+			rotation: 'Bakurani, Sabatulo, Ozeti, Zestafona'
+		});
+		expect(rotationVars(entries, 0)).toMatchObject({
+			next_weather: 'Day Clear',
+			next_mode: 'King of the Hill'
+		});
+		// no lighting named, and no mode: the weather is unspecified, the mode unknown
+		expect(rotationVars(entries, 2)).toMatchObject({ next_weather: 'Unspecified', next_mode: '…' });
+		expect(rotationVars(entries, 3)).toMatchObject({
+			next_weather: 'Unspecified',
+			next_mode: 'Hardcore'
+		});
+		// the organisation's: each id however the game spells it, the rest the game's
+		const names = cleanChatNames({
+			weather: { DayLateRain: 'Lluvia', none: 'Sin definir' },
+			modes: { KOTH: 'Rey de la Colina' },
+			modifiers: { KOTH_InfantryOnly: 'Solo infantería', limitedgear: 'Equipo limitado' }
+		});
+		expect(rotationVars(entries, 1, names)).toMatchObject({
+			next_map: 'Sabatulo',
+			next_weather: 'Lluvia',
+			next_mode: 'Solo infantería + Equipo limitado'
+		});
+		expect(rotationVars(entries, 0, names)).toMatchObject({
+			next_weather: 'Day Clear',
+			next_mode: 'Rey de la Colina'
+		});
+		expect(rotationVars(entries, 2, names).next_weather).toBe('Sin definir');
+		expect(rotationVars(entries, 3, names).next_mode).toBe('Hardcore');
+		expect(rotationVars(entries, 7, names)).toMatchObject({ next_weather: '…', next_mode: '…' });
+	});
+
+	test('a Chat command offers {next_weather} and {next_mode}, no other rule fills them', () => {
+		for (const name of ['next_weather', 'next_mode']) {
+			expect(MESSAGE_RULES.chat_command?.own).toContain(name);
+			for (const [kind, rule] of Object.entries(MESSAGE_RULES))
+				if (kind !== 'chat_command')
+					expect({ kind, has: [...rule.own, ...(rule.ownOrg ?? [])].includes(name) }).toEqual({
+						kind,
+						has: false
+					});
+		}
 	});
 
 	test('{top}: the board’s first three, each name on one line and cut short', () => {
@@ -604,6 +670,8 @@ describe('a Chat command’s own placeholders', () => {
 			'commands',
 			'teams',
 			'next_map',
+			'next_weather',
+			'next_mode',
 			'rotation',
 			'rank',
 			'top'

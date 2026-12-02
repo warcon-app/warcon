@@ -31,11 +31,18 @@ import { GameError, type WardogsClient } from './rcon';
 import { settingsFingerprint } from './fingerprint';
 import { rewriteRotation } from './rotation-shuffle';
 import { entryKey } from '../rotation-doc';
-import { isMod, mapId, mapName, modKey, prettify } from '../format';
+import { mapId, mapName } from '../format';
 import { MAX_CHAT } from '../chat';
 import { oneLine } from '../saved-messages';
 import { COMMAND_PREFIX } from '../chat-commands';
 import { MAP_VOTE_DEFAULTS, MAP_VOTE_LIMITS, MAP_VOTE_MENU_TOKEN } from '../map-vote';
+import {
+	modifierNames,
+	namesWeather,
+	NO_CHAT_NAMES,
+	weatherName,
+	type ChatNames
+} from '../chat-names';
 import type { MapSelection, Rotation } from '../types';
 
 /** The outbox action that opens a vote: the options read from the rotation and said (not in ACTIONS). */
@@ -147,14 +154,6 @@ export function voteOptions(
 	return out;
 }
 
-/** An entry's modifiers, each once (Limited Gear has two ids), as players know them. */
-const modifiersOf = (e: MapSelection): string[] => {
-	const one = new Map<string, string>();
-	for (const id of e.experiences.filter(isMod))
-		if (!one.has(modKey(id))) one.set(modKey(id), prettify(id.replace(/^KOTH_/i, '')));
-	return [...one.values()];
-};
-
 /** Cut to `max` UTF-16 units, never through a character: half an emoji is dropped, not sent. */
 const cut = (text: string, max: number): string => {
 	const out = text.slice(0, Math.max(0, max));
@@ -164,18 +163,32 @@ const cut = (text: string, max: number): string => {
 const shorten = (text: string, max: number): string =>
 	text.length <= max ? text : cut(text, max - 1).trimEnd() + '…';
 
-/** A rotation entry can leave its lighting blank or use the game's None sentinel. */
-export const voteWeather = (entry: MapSelection): string =>
-	/^\s*none\s*$/i.test(entry.lighting) ? '' : oneLine(prettify(entry.lighting), MAX_CHAT);
+/**
+ * An entry's weather as the organisation calls it (`names`), else the game's; '' where the entry
+ * names none (blank, or the game's None), which a ballot leaves out.
+ */
+export const voteWeather = (entry: MapSelection, names: ChatNames = NO_CHAT_NAMES): string =>
+	namesWeather(entry.lighting) ? oneLine(weatherName(names, entry.lighting), MAX_CHAT) : '';
 
-/** Each map with its configured weather and, when the options differ, its modifiers. */
-export function optionNames(options: readonly VoteOption[], max = MAX_CHAT): string[] {
-	const mods = options.map((o) => modifiersOf(o.entry));
+/** The winning entry's weather in the result: an entry that names none is "Unspecified". */
+export const winnerWeather = (entry: MapSelection, names: ChatNames = NO_CHAT_NAMES): string =>
+	oneLine(weatherName(names, entry.lighting), MAX_CHAT);
+
+/**
+ * Each map with its configured weather and, when the options differ, its modifiers, the weather
+ * and modifiers as the organisation calls them (`names`).
+ */
+export function optionNames(
+	options: readonly VoteOption[],
+	max = MAX_CHAT,
+	names: ChatNames = NO_CHAT_NAMES
+): string[] {
+	const mods = options.map((o) => modifierNames(names, o.entry.experiences));
 	const key = (m: string[]) => [...m].sort().join('+');
 	const alike = mods.every((m) => key(m) === key(mods[0] ?? []));
 	return options.map((o, i) => {
 		const name = mapName(o.entry.map);
-		const weather = voteWeather(o.entry);
+		const weather = voteWeather(o.entry, names);
 		let modes = alike ? '' : mods[i].join(', ');
 		if (modes && weather) {
 			// Reserve the map name and weather before making room for modifiers.
@@ -196,20 +209,27 @@ export function optionNames(options: readonly VoteOption[], max = MAX_CHAT): str
 }
 
 /** Keep all ballot numbers and counts even when the rotation gives five long labels. */
-export function optionsLine(options: readonly VoteOption[], counts?: readonly number[]): string {
-	const numbered = (names: string[]) =>
-		names
+export function optionsLine(
+	options: readonly VoteOption[],
+	counts?: readonly number[],
+	names: ChatNames = NO_CHAT_NAMES
+): string {
+	const numbered = (labels: string[]) =>
+		labels
 			.map((name, i) => `${COMMAND_PREFIX}${i + 1} ${name}${counts ? ' ' + (counts[i] ?? 0) : ''}`)
 			.join(' · ');
-	const names = optionNames(options);
-	const line = numbered(names);
+	const labels = optionNames(options, MAX_CHAT, names);
+	const line = numbered(labels);
 	if (line.length <= MAX_CHAT) return line;
-	const fixed = numbered(names.map(() => '')).length;
-	return numbered(optionNames(options, Math.floor((MAX_CHAT - fixed) / options.length)));
+	const fixed = numbered(labels.map(() => '')).length;
+	return numbered(optionNames(options, Math.floor((MAX_CHAT - fixed) / options.length), names));
 }
 
-export const tallyLine = (options: readonly VoteOption[], counts: readonly number[]): string =>
-	optionsLine(options, counts);
+export const tallyLine = (
+	options: readonly VoteOption[],
+	counts: readonly number[],
+	names: ChatNames = NO_CHAT_NAMES
+): string => optionsLine(options, counts, names);
 
 /**
  * Put a ballot or tally in its message, giving the list priority over the text around it.
@@ -261,6 +281,9 @@ export interface Vote {
 	openedAt: number;
 	closesAt: number;
 	options: VoteOption[];
+	/** what the organisation called the weather and modes when the vote opened: its tally and
+	 *  result say them as its options did */
+	names: ChatNames;
 	/** the entry being played when the options were read (its entryKey); '' where the server did
 	 *  not say: the result is for the match on that entry and no other */
 	on: string;
@@ -281,6 +304,24 @@ const reads = new Map<string, number>();
 
 /** A server's vote, for the tests. */
 export const voteOf = (serverId: string): Vote | undefined => votes.get(serverId);
+
+/**
+ * How many times a rule has rewritten each server's rotation (a vote's winner put next, a shuffle).
+ * Only ever counts up, and is not forgotten with a server's vote: a server without a Map vote rule
+ * forgets that at every look, and a shuffle's rewrite must still count. A number a server.
+ */
+const rotationWrites = new Map<string, number>();
+
+/**
+ * A rule has rewritten the server's rotation: what a Chat command holds of it (read once a minute)
+ * is read again before `{next_map}` says it, so `!nextmap` names a vote's winner at once.
+ */
+export function noteRotationWritten(serverId: string): void {
+	rotationWrites.set(serverId, (rotationWrites.get(serverId) ?? 0) + 1);
+}
+
+/** How many times a rule has rewritten the server's rotation since this process started. */
+export const rotationGeneration = (serverId: string): number => rotationWrites.get(serverId) ?? 0;
 
 /**
  * Forgets what the rule holds of one server (its Map vote off or gone, the server gone), or of every
@@ -461,6 +502,7 @@ export function voteStep(
 			openedAt: 0,
 			closesAt: 0,
 			options: [],
+			names: NO_CHAT_NAMES,
 			on: '',
 			ballots: new Map(),
 			tallied: false
@@ -566,14 +608,17 @@ const rotationRefusal = (r: Pick<Rotation, 'enabled' | 'mode'>): string =>
  * The vote's opening, at delivery: the options read from the rotation as it stands, said with the
  * rule's text, and the vote open from then for its seconds. Not opened when the match it was for has
  * ended or the vote was called off meanwhile (skipped), or when the rotation cannot take a winner
- * (refused, which the rule's row and Discord show). The result names maps only.
+ * (refused, which the rule's row and Discord show). The result names maps only. `names` reads the
+ * organisation's for the weather and modes, once the vote is sure to open; its tally and result
+ * keep them.
  */
 export async function openVoteOnServer(
 	client: WardogsClient,
 	serverId: string,
 	params: Record<string, unknown>,
 	match: MatchNow | null,
-	now: () => number = Date.now
+	now: () => number = Date.now,
+	names: () => Promise<ChatNames> = async () => NO_CHAT_NAMES
 ): Promise<VoteDelivery> {
 	const v = votes.get(serverId);
 	if (!v || v.phase !== 'opening' || v.decidedAt !== Number(params.decidedAt))
@@ -601,12 +646,14 @@ export async function openVoteOnServer(
 			Array.isArray(parts) && parts.every((part) => typeof part === 'string')
 				? parts
 				: str(params.text, 4 * MAX_CHAT);
-		const message = fillOptions(text, optionsLine(options));
+		const named = await names();
+		const message = fillOptions(text, optionsLine(options, undefined, named));
 		await ACTIONS.broadcast.run(client, { message });
 		const seconds = int(params.seconds, MAP_VOTE_DEFAULTS.seconds, ...MAP_VOTE_LIMITS.seconds);
 		const on = live.entries[live.nowIndex];
 		v.on = on ? entryKey(on) : '';
 		v.options = options;
+		v.names = named;
 		v.ballots = new Map();
 		v.openedAt = now();
 		v.closesAt = v.openedAt + seconds * 1000;

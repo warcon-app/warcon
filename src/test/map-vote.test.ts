@@ -80,6 +80,8 @@ interface Game {
 	lines: Record<string, unknown>[];
 	said: string[];
 	chatReads: number;
+	/** whispers sent, to whom and what */
+	whispers: [string, string][];
 }
 
 describe.skipIf(!hasTestDb)('Map vote, live', () => {
@@ -89,7 +91,11 @@ describe.skipIf(!hasTestDb)('Map vote, live', () => {
 	const games = new Map<string, Game>();
 	const game = (serverId: string): Game => {
 		let g = games.get(serverId);
-		if (!g) games.set(serverId, (g = { leading: 40, seq: 0, lines: [], said: [], chatReads: 0 }));
+		if (!g)
+			games.set(
+				serverId,
+				(g = { leading: 40, seq: 0, lines: [], said: [], chatReads: 0, whispers: [] })
+			);
 		return g;
 	};
 	const demoOf = (serverId: string) =>
@@ -152,6 +158,11 @@ describe.skipIf(!hasTestDb)('Map vote, live', () => {
 						.filter((l) => (l.seq as number) > after)
 						.slice(0, Number(q.get('limit')));
 					return answer(200, { latestSeq: g.seq, messages, count: messages.length });
+				}
+				const whisper = /^\/v1\/players\/(\d{17})\/message$/.exec(path);
+				if (method === 'POST' && whisper) {
+					g.whispers.push([whisper[1], JSON.parse(body ?? '{}').message]);
+					return answer(200, { message: 'Message sent.' });
 				}
 				if (method === 'POST' && path === '/v1/broadcast')
 					g.said.push(JSON.parse(body ?? '{}').message);
@@ -350,6 +361,109 @@ describe.skipIf(!hasTestDb)('Map vote, live', () => {
 		for (const voter of VOTERS) expect(kept).not.toContain(voter);
 		// and no table holds a word of the chat
 		expect(await everything()).not.toContain(MARK);
+	}, 60_000);
+
+	test("a vote in the organisation's names; names saved while it is open wait for the next", async () => {
+		const w = await seedWorld(env);
+		await setRotation(w.server.id, ROTATION);
+		const m = await memoryOf(w);
+		const g = game(w.server.id);
+		const name = async (orgId: string, who: SessionUser | null, chatNames: unknown) => {
+			const res = await callApi(await route('PATCH', 'api/orgs/[id]'), who, {
+				method: 'PATCH',
+				params: { id: orgId },
+				body: { chatNames }
+			});
+			expect([res.status, res.message]).toEqual([200, '']);
+		};
+		// another organisation's names are its own
+		await name(w.otherOrg.id, w.users.outsider, { weather: { DayEarlyFog: 'Brouillard' } });
+		// a name is words, never a placeholder: {votes} in one is said as it is
+		await name(w.org.id, w.users.owner, {
+			weather: { DayEarlyFog: 'Niebla', DayEndClear: 'Atardecer', DayLateRain: 'Lluvia {votes}' }
+		});
+		// !next on the same server: what is up next, read from the rotation the vote rewrites
+		const next = await save(w, 'chat_command', {
+			command: 'next',
+			replies: 'Next: {next_map}, {next_weather}',
+			cooldownSeconds: 0
+		});
+		expect([next.status, next.message]).toEqual([201, '']);
+		const made = await save(w, 'map_vote', {
+			minPlayers: 2,
+			seconds: 60,
+			tallyMessage: 'Votos: {tally}',
+			resultMessage: 'Siguiente: {winner} ({weather}).'
+		});
+		expect(made.status).toBe(201);
+		const id = (made.body as { trigger: TriggerView }).trigger.id;
+		await look(m);
+		say(w, A, '!next');
+		await look(m);
+		expect(g.whispers.at(-1)).toEqual([A, 'Next: Ozeti, Niebla']);
+		g.leading = 87;
+		await look(m);
+		g.leading = 95;
+		await look(m);
+		await done((await rowsOf(id))[0].id);
+		const menu = '!1 Ozeti (Niebla) · !2 Zestafona (Atardecer) · !3 Sabatulo (Lluvia {votes})';
+		expect(g.said).toEqual([`Next map vote (60 s). Type in chat: ${menu}`]);
+		// renamed while the vote is open: its tally and result say what its options said
+		await name(w.org.id, w.users.owner, { weather: { DayLateRain: 'Tormenta' } });
+		say(w, A, '!3');
+		say(w, B, '!3');
+		await look(m);
+		const vote = voteOf(w.server.id)!;
+		vote.openedAt = Date.now() - 40_000;
+		vote.closesAt = Date.now() + 20_000;
+		await look(m);
+		const [tally] = (await rowsOf(id)).filter((r) => r.action === 'broadcast');
+		await done(tally.id);
+		expect(g.said.at(-1)).toBe(
+			'Votos: !1 Ozeti (Niebla) 0 · !2 Zestafona (Atardecer) 0 · !3 Sabatulo (Lluvia {votes}) 2'
+		);
+		vote.closesAt = Date.now() - 1;
+		await look(m);
+		const [row] = (await rowsOf(id)).filter((r) => r.action === 'map_vote');
+		const applied = await done(row.id);
+		expect(applied.state).toBe('delivered');
+		expect(g.said.at(-1)).toBe('Siguiente: Sabatulo (Lluvia {votes}).');
+		expect(g.said.join(' ')).not.toContain('Brouillard');
+		expect(g.said.join(' ')).not.toContain('Tormenta');
+		// !next names the winner at once, not the entry the rotation had a minute ago (the names,
+		// read under a minute ago, are the ones from before the rename)
+		say(w, B, '!next');
+		await look(m);
+		expect(g.whispers.at(-1)).toEqual([B, 'Next: Sabatulo, Lluvia {votes}']);
+	}, 60_000);
+
+	test("names that cannot be read: a vote opens in the game's", async () => {
+		const w = await seedWorld(env);
+		await setRotation(w.server.id, ROTATION);
+		const m = await memoryOf(w);
+		const g = game(w.server.id);
+		const made = await save(w, 'map_vote', { minPlayers: 2, seconds: 60 });
+		expect(made.status).toBe(201);
+		const id = (made.body as { trigger: TriggerView }).trigger.id;
+		const warn = spyOn(console, 'warn').mockImplementation(() => {});
+		await env.sql`ALTER TABLE org_chat_names RENAME TO org_chat_names_away`;
+		try {
+			await look(m);
+			g.leading = 87;
+			await look(m);
+			g.leading = 95;
+			await look(m);
+			const sent = await done((await rowsOf(id))[0].id);
+			expect(sent.state).toBe('delivered');
+			expect(g.said).toEqual([`Next map vote (60 s). Type in chat: ${MENU}`]);
+			expect(voteOf(w.server.id)?.phase).toBe('open');
+			expect(warn.mock.calls.map((c) => String(c[0]))).toContain(
+				'[warcon] names in chat for a map vote:'
+			);
+		} finally {
+			await env.sql`ALTER TABLE org_chat_names_away RENAME TO org_chat_names`;
+			warn.mockRestore();
+		}
 	}, 60_000);
 
 	test('the winner swaps places with the entry next, and comes up at the next match', async () => {

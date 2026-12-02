@@ -268,9 +268,10 @@ import {
 	tallyLine,
 	voteReplay,
 	voteStep,
-	voteWeather,
+	winnerWeather,
 	type MapVoteConfig
 } from './map-vote';
+import { chatNamesFor } from './chat-names';
 import type { DbOrTx } from './db';
 import { MAP_DISPLAY, mapName } from '$lib/format';
 import { seenAs } from '$lib/anonymous';
@@ -1905,8 +1906,8 @@ function evalMapVote(ctx: TickContext, row: TriggerRow, cfg: MapVoteConfig, out:
 	if (step.do === 'tally') {
 		const total = step.counts.reduce((a, b) => a + b, 0);
 		const message = said(cfg.tallyMessage, {
-			tally: tallyLine(vote.options, step.counts),
-			options: optionsLine(vote.options),
+			tally: tallyLine(vote.options, step.counts, vote.names),
+			options: optionsLine(vote.options, undefined, vote.names),
 			total
 		});
 		if (message) say('tally', message, 'Votes so far said.');
@@ -1925,8 +1926,8 @@ function evalMapVote(ctx: TickContext, row: TriggerRow, cfg: MapVoteConfig, out:
 		return;
 	}
 	const own = {
-		tally: tallyLine(vote.options, step.counts),
-		options: optionsLine(vote.options),
+		tally: tallyLine(vote.options, step.counts, vote.names),
+		options: optionsLine(vote.options, undefined, vote.names),
 		total: step.total
 	};
 	if (step.winner === null) {
@@ -1958,7 +1959,7 @@ function evalMapVote(ctx: TickContext, row: TriggerRow, cfg: MapVoteConfig, out:
 			message: said(cfg.resultMessage, {
 				...own,
 				winner,
-				weather: voteWeather(option.entry) || 'Unspecified',
+				weather: winnerWeather(option.entry, vote.names),
 				votes
 			})
 		},
@@ -2793,10 +2794,12 @@ export async function dryRun(
 			}));
 		const counts = options.map((_, i) => Math.max(0, 4 - 2 * i));
 		const total = counts.reduce((a, b) => a + b, 0);
+		// the weather as the organisation calls it, as a live vote would say it
+		const names = await chatNamesFor(env, server.orgId);
 		const own = {
 			seconds: c.seconds,
-			options: optionsLine(options),
-			tally: tallyLine(options, counts),
+			options: optionsLine(options, undefined, names),
+			tally: tallyLine(options, counts, names),
 			total
 		};
 		const say = (label: string, text: string, more: Record<string, string | number> = {}) => {
@@ -2815,7 +2818,7 @@ export async function dryRun(
 		if (options.length)
 			say('once the winner is next', c.resultMessage, {
 				winner: mapName(options[0].entry.map),
-				weather: voteWeather(options[0].entry) || 'Unspecified',
+				weather: winnerWeather(options[0].entry, names),
 				votes: counts[0]
 			});
 		say('with too few votes', c.noneMessage);
@@ -2839,6 +2842,8 @@ export async function dryRun(
 				commands: commandsLine(words),
 				teams: UNKNOWN,
 				next_map: UNKNOWN,
+				next_weather: UNKNOWN,
+				next_mode: UNKNOWN,
 				rotation: UNKNOWN,
 				rank: UNKNOWN,
 				org_rank: UNKNOWN,

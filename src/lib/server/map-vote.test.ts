@@ -26,11 +26,13 @@ import {
 	voteWantsChat,
 	voteWords,
 	winnerOf,
+	winnerWeather,
 	type MapVoteConfig,
 	type VoteLook
 } from './map-vote';
 import { MAP_VOTE_DEFAULTS } from '../map-vote';
 import { MAX_CHAT } from '../chat';
+import { cleanChatNames, MAX_CHAT_NAME, NO_CHAT_NAMES } from '../chat-names';
 import { rotationFromText, rotationIntoText } from '../rotation-doc';
 import type { MapSelection } from '../types';
 
@@ -162,6 +164,48 @@ describe('voteOptions', () => {
 		];
 		expect(optionsLine(voteOptions(gear, 0, 1, 'Kavkazi', 5))).toBe('!1 Ozeti · !2 Sabatulo');
 	});
+	test("the weather and modifiers as the organisation calls them, the rest as the game's", () => {
+		const names = cleanChatNames({
+			weather: { DayLateRain: 'Lluvia', dayearlyfog: 'Niebla', None: 'Sin definir' },
+			modifiers: { KOTH_InfantryOnly: 'Solo infantería' }
+		});
+		const mixed = [
+			entry('Kavkazi', ['Bakurani_KOTH_01']), // on
+			entry('Europe', ['Madrid_KOTH_01', 'KOTH_InfantryOnly'], '', 'DayEarlyFog'), // next
+			entry('Russia', ['Moscow_KOTH_01'], '', 'DayLateRain'),
+			entry('NorthAmerica', ['Detroit_KOTH_01', 'KOTH_InfantryOnly', 'KOTH_Hardcore'], '', 'nOnE')
+		];
+		const options = voteOptions(mixed, 0, 1, 'Kavkazi', 5);
+		// an entry with no lighting still says none, whatever "none" is called
+		expect(optionsLine(options, undefined, names)).toBe(
+			'!1 Ozeti (Solo infantería, Niebla) · !2 Sabatulo (Lluvia) · !3 Zestafona (Solo infantería, Hardcore)'
+		);
+		expect(tallyLine(options, [2, 0, 1], names)).toBe(
+			'!1 Ozeti (Solo infantería, Niebla) 2 · !2 Sabatulo (Lluvia) 0 · !3 Zestafona (Solo infantería, Hardcore) 1'
+		);
+		// the game's names without any
+		expect(optionsLine(options)).toBe(optionsLine(options, undefined, NO_CHAT_NAMES));
+		// the result's {weather}: the winner's, or what the organisation calls none
+		expect(winnerWeather(options[1].entry, names)).toBe('Lluvia');
+		expect(winnerWeather(options[2].entry, names)).toBe('Sin definir');
+		expect(winnerWeather(options[2].entry)).toBe('Unspecified');
+		expect(winnerWeather(options[0].entry)).toBe('Day Early Fog');
+	});
+	test('a name is text, never a placeholder or a pattern', () => {
+		const names = cleanChatNames({ weather: { DayClear: "{winner} $& $' {options}" } });
+		const options = voteOptions(
+			[entry('Kavkazi'), entry('Europe'), entry('Russia')],
+			0,
+			1,
+			'Kavkazi',
+			3
+		);
+		const line = optionsLine(options, undefined, names);
+		expect(line).toBe(
+			"!1 Ozeti ({winner} $& $' {options}) · !2 Sabatulo ({winner} $& $' {options})"
+		);
+		expect(fillOptions('Vote: {options}', line)).toBe(`Vote: ${line}`);
+	});
 	test('an entry the server refuses is no option', () => {
 		const entries = [
 			{ ...entry('Kavkazi'), denied: false },
@@ -228,6 +272,40 @@ describe('the texts', () => {
 			}
 		}
 		const choices = tally.split(' · ');
+		for (const [i, count] of counts.entries()) expect(choices[i]).toEndWith(` ${count}`);
+	});
+	test('five options with the longest names an organisation can give still fit, each readable', () => {
+		const long = (c: string) => c.repeat(MAX_CHAT_NAME);
+		const names = cleanChatNames({
+			weather: { DayLateGrayFog: long('w') },
+			modifiers: { InfantryOnly: long('i'), Hardcore: long('h'), LimitedGear: long('g') }
+		});
+		const maps = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo'];
+		const modes = [
+			['KOTH_InfantryOnly', 'KOTH_Hardcore', 'KOTH_LimitedGear'],
+			['KOTH_InfantryOnly'],
+			['KOTH_Hardcore'],
+			[],
+			['LimitedGear']
+		];
+		const options = voteOptions(
+			[entry('Playing'), ...maps.map((name, i) => entry(name, modes[i], '', 'DayLateGrayFog'))],
+			0,
+			1,
+			'Playing',
+			5
+		);
+		const counts = [5, 4, 3, 2, 1];
+		for (const line of [
+			optionsLine(options, undefined, names),
+			tallyLine(options, counts, names)
+		]) {
+			expect(line.length).toBeLessThanOrEqual(MAX_CHAT);
+			const choices = line.split(' · ');
+			expect(choices).toHaveLength(maps.length);
+			for (const [i, name] of maps.entries()) expect(choices[i]).toStartWith(`!${i + 1} ${name}`);
+		}
+		const choices = tallyLine(options, counts, names).split(' · ');
 		for (const [i, count] of counts.entries()) expect(choices[i]).toEndWith(` ${count}`);
 	});
 	test('the votes so far, counted once a player', () => {
@@ -619,6 +697,23 @@ describe('a vote on the mock game', () => {
 		expect(said).toEqual([`${menu} / ${menu}`]);
 		expect(voteOf(server)).toMatchObject({ phase: 'open', openedAt: 5_000, closesAt: 65_000 });
 		expect(voteOf(server)!.options.map((o) => o.index)).toEqual([1, 2]);
+		expect(voteOf(server)!.names).toEqual(NO_CHAT_NAMES);
+	});
+
+	test("opens in the organisation's names, and keeps them for its tally and result", async () => {
+		const { client, server, params } = await deciding();
+		const { said } = watch(client);
+		const names = cleanChatNames({ weather: { DayClear: 'Despejado' } });
+		await openVoteOnServer(
+			client,
+			server,
+			params,
+			match,
+			() => 5_000,
+			async () => names
+		);
+		expect(said).toEqual(['Next map vote: !1 Ozeti (Despejado) · !2 Zestafona (Despejado)']);
+		expect(voteOf(server)!.names).toEqual(names);
 	});
 
 	test('a rotation that is off, Random, or without two other maps: no vote, said so, once', async () => {
@@ -650,9 +745,29 @@ describe('a vote on the mock game', () => {
 			skipped: true
 		});
 		const c = await deciding();
+		// a vote that does not open reads no names
+		let read = 0;
+		const names = async () => (read++, NO_CHAT_NAMES);
 		expect(
-			await openVoteOnServer(c.client, c.server, { ...c.params, decidedAt: 1 }, match)
+			await openVoteOnServer(
+				c.client,
+				c.server,
+				{ ...c.params, decidedAt: 1 },
+				match,
+				Date.now,
+				names
+			)
 		).toMatchObject({ skipped: true, message: 'The vote was called off before it opened.' });
+		const d = await deciding();
+		await openVoteOnServer(
+			d.client,
+			d.server,
+			d.params,
+			{ ...match, map: 'Europe' },
+			Date.now,
+			names
+		);
+		expect(read).toBe(0);
 	});
 
 	/** A vote opened, the votes cast, closed: what the evaluation would queue for its winner. */
