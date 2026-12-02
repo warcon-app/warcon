@@ -1303,7 +1303,7 @@
 			label: 'Next map',
 			command: 'next',
 			aliases: 'maps',
-			replies: 'Up next: {next_map}. In rotation: {rotation}',
+			replies: 'Up next: {next_map}, {next_weather}, {next_mode}. In rotation: {rotation}',
 			cooldown: 10
 		},
 		{
@@ -1996,6 +1996,21 @@
 		</div>
 	{/each}
 </div>
+
+{#snippet chatNamesNote()}
+	<p class="note">
+		Weather, game mode and modifiers are said in the game's English unless the owners of
+		{data.server.orgName} give them names of their own,
+		{#if data.server.manager}
+			under <a
+				class="text-accent hover:underline"
+				href="/orgs/{encodeURIComponent(data.server.orgId)}/messages">Names in chat</a
+			> on the organisation's Messages tab.
+		{:else}
+			under Names in chat on the organisation's Messages tab.
+		{/if}
+	</p>
+{/snippet}
 
 {#snippet placeholders(kind: TriggerKind, texts: string[], said: boolean = false)}
 	{@const odd = unfilled(texts, kind, said)}
@@ -3955,14 +3970,17 @@
 						a word is letters and digits, up to {MAX_COMMAND_WORD}, with up to
 						{MAX_COMMAND_ALIASES} others. Nothing after the word is repeated back, so a command cannot
 						make the server say a player's words. {'{commands}'} lists this server's words,
-						{'{teams}'} the players on each side, {'{next_map}'} and {'{rotation}'} come from the server's
-						rotation, {'{rank}'} and {'{top}'} from its all-time board by kills, {'{org_rank}'} from that
-						board over every server of the organisation (in a whisper only, as the org-wide stats). Said
-						to everyone, a player in anonymous mode goes by the name the other players see, and their
-						SteamID, ping, stats and rank are left out. A name is one a player chose, said in the server's
-						voice whenever they ask, so leave {'{name}'} out of a broadcast or keep such names off with
-						the Name filter. A player gets six answers a minute at most.
+						{'{teams}'} the players on each side, {'{next_map}'}, {'{next_weather}'}, {'{next_mode}'}
+						(its modifiers, or King of the Hill where it has none) and {'{rotation}'} come from the server's
+						rotation,
+						{'{rank}'} and {'{top}'} from its all-time board by kills, {'{org_rank}'} from that board
+						over every server of the organisation (in a whisper only, as the org-wide stats). Said to
+						everyone, a player in anonymous mode goes by the name the other players see, and their SteamID,
+						ping, stats and rank are left out. A name is one a player chose, said in the server's voice
+						whenever they ask, so leave {'{name}'} out of a broadcast or keep such names off with the
+						Name filter. A player gets six answers a minute at most.
 					</p>
+					{@render chatNamesNote()}
 					<p class="note">
 						Nothing a player types is kept: not the lines that are no command, and not who used this
 						one. The rule's row only counts how often it answered.
@@ -4198,6 +4216,7 @@
 						swaps places with the entry the server had next in the config document, so the rotation must
 						be on and Ordered.
 					</p>
+					{@render chatNamesNote()}
 					<p class="note">
 						The panel reads the chat for this rule only around its vote, from five points short of
 						its score until the vote closes, and keeps nothing of it: who voted for which map is

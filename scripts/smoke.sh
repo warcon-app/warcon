@@ -165,6 +165,11 @@ check saved-messages-save '"savedMessages":[{"name":"Restart soon"' "$(req $J1 P
 check saved-messages-owner '"name":"Restart soon"' "$(req $J1 GET /api/servers/$SID/saved-messages)"
 check messages-page '200' "$(pagecode $J1 /orgs/$ORG/messages)"
 check bob-saved-messages-denied "your role 'viewer' does not include it" "$(req $J3 GET /api/servers/$SID/saved-messages)"
+# names in chat: the org's owners name the weather and modes its rules say in game
+check chat-names-save '"daylaterain":"Lluvia"' "$(req $J1 PATCH /api/orgs/$ORG '{"chatNames":{"weather":{"DayLateRain":"Lluvia"}}}')"
+check chat-names-bad-id 'is not an id the game gives' "$(req $J1 PATCH /api/orgs/$ORG '{"chatNames":{"weather":{"Day Late Rain":"Lluvia"}}}')"
+check messages-page-chat-names 'Lluvia' "$(curl -s -b $J1 $B/orgs/$ORG/messages)"
+check bob-chat-names-denied 'Only an owner' "$(req $J3 PATCH /api/orgs/$ORG '{"chatNames":{}}')"
 # map sets: the org's owners keep them, whoever may apply a server's config reads them there
 check map-set-save '"name":"Infantry"' "$(req $J1 POST /api/orgs/$ORG/map-sets '{"name":"Infantry","entries":[{"map":"Kavkazi","experiences":["Bakurani_KOTH_01","KOTH_InfantryOnly"],"lighting":"DayClear"}]}')"
 check map-set-bad-id 'is not a time of day id' "$(req $J1 POST /api/orgs/$ORG/map-sets '{"name":"Bad","entries":[{"map":"Kavkazi","lighting":"Day Clear"}]}')"

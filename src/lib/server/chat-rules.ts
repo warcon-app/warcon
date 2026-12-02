@@ -12,6 +12,7 @@
 import { ApiError, int } from './http';
 import { MAX_CHAT } from '$lib/chat';
 import { mapName } from '$lib/format';
+import { modeLine, NO_CHAT_NAMES, weatherName, type ChatNames } from '$lib/chat-names';
 import { oneLine } from '$lib/saved-messages';
 import type { ChatLine } from '$lib/chat-read';
 import {
@@ -469,18 +470,33 @@ export function teamsLine(
 		.join(' · ');
 }
 
+/** What a Chat command reads of the server's rotation. */
+export interface RotationVars {
+	next_map: string;
+	next_weather: string;
+	next_mode: string;
+	rotation: string;
+}
+
 /**
- * `{next_map}` and `{rotation}` from the server's rotation: the map up next (`…` when the game does
- * not say), and its maps in the order they first come up, each once.
+ * `{next_map}`, `{next_weather}`, `{next_mode}` and `{rotation}` from the server's rotation: the
+ * map up next, its weather and how it is played (its modifiers, "Infantry Only", or the game mode
+ * where it has none, "King of the Hill"), the weather and modes as the organisation calls them
+ * (`names`), `…` when the game does not say; and its maps in the order they first come up, each once. An entry up next that names no
+ * lighting has the weather "Unspecified" (or the organisation's word for it).
  */
 export function rotationVars(
-	entries: readonly { map: string; denied?: boolean }[],
-	next: number
-): { next_map: string; rotation: string } {
+	entries: readonly { map: string; denied?: boolean; lighting?: string; experiences?: string[] }[],
+	next: number,
+	names: ChatNames = NO_CHAT_NAMES
+): RotationVars {
 	const upNext = Number.isInteger(next) && next >= 0 ? entries[next] : undefined;
 	const maps = [...new Set(entries.filter((e) => e.map && !e.denied).map((e) => mapName(e.map)))];
+	const known = !!upNext?.map;
 	return {
-		next_map: upNext?.map ? mapName(upNext.map) : UNKNOWN,
+		next_map: known ? mapName(upNext.map) : UNKNOWN,
+		next_weather: known ? weatherName(names, upNext.lighting) : UNKNOWN,
+		next_mode: (known && modeLine(names, upNext.experiences ?? [])) || UNKNOWN,
 		rotation: maps.join(', ') || UNKNOWN
 	};
 }
