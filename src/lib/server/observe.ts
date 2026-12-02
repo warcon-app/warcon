@@ -874,6 +874,7 @@ export async function observeServer(env: Env, m: ServerMemory, kinds: ObserveKin
 				features: m.identity.features,
 				rows,
 				suspended: !!m.org.suspendedAt,
+				closedMatch: m.closed?.id ?? null,
 				everyMs: Math.min(cadence.players, cadence.status),
 				client,
 				now: Date.now()

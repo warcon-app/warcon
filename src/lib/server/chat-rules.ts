@@ -3,7 +3,8 @@
 // a word a player types ("!rules") with its organisation's own lines, to that player or to everyone.
 // A Staff call sends what a player types after its words ("!admin he is stuck at B") to the
 // organisation's Discord and tells the player so. A Map vote takes its options' numbers ("!2") as
-// votes while a vote is open (map-vote.ts), and answers none of them.
+// votes while a vote is open (map-vote.ts), and answers none of them. A Team kill limit with sorry
+// words is read too: a sorry ("!sorry") takes the player's latest team kill back (team-kill-sorry.ts).
 //
 // Nothing a player typed is repeated by the server: no placeholder carries it, so a command cannot
 // make the server say a player's words. And nothing typed is kept: the step below reads the lines
@@ -26,11 +27,22 @@ import {
 } from '$lib/chat-commands';
 import { UNKNOWN } from './message-vars';
 import { voteWords, type MapVoteConfig } from './map-vote';
+import { sorryOn, sorryWordsOf } from './team-kill-sorry';
+import type { TeamKillConfig } from './trigger-rules';
 import type { TriggerKind } from '$lib/types';
 
 export type ChatKind = 'chat_command' | 'staff_call' | 'map_vote';
 export const isChatKind = (kind: TriggerKind | string): kind is ChatKind =>
 	kind === 'chat_command' || kind === 'staff_call' || kind === 'map_vote';
+
+/** The kinds of rule that read the chat: the chat rules, and a Team kill limit with sorry words. */
+export type ChatRuleKind = ChatKind | 'team_kill';
+/**
+ * Whether a rule of this kind and config reads the chat: a chat rule always, a Team kill limit when
+ * players may say sorry. Such a rule needs Read chat to be saved, and its words are the server's.
+ */
+export const readsChatRule = (kind: TriggerKind | string, config: unknown): boolean =>
+	isChatKind(kind) || (kind === 'team_kill' && sorryOn(config));
 
 /** The longest wait a rule can put between two answers. */
 export const CHAT_MAX_COOLDOWN = 3600;
@@ -185,13 +197,17 @@ export const CHAT_WAIT_WORDS: Record<ChatWait, string> = {
 export interface ChatRule {
 	id: string;
 	name: string;
-	kind: ChatKind;
-	config: ChatCommandConfig | StaffCallConfig | MapVoteConfig;
+	kind: ChatRuleKind;
+	config: ChatCommandConfig | StaffCallConfig | MapVoteConfig | TeamKillConfig;
 }
 
-/** Every word a rule answers to, its own first: a Map vote's are its options' numbers. */
-export function chatWords(kind: ChatKind, config: unknown): string[] {
+/**
+ * Every word a rule answers to, its own first: a Map vote's are its options' numbers, a Team kill
+ * limit's its sorry words.
+ */
+export function chatWords(kind: ChatRuleKind, config: unknown): string[] {
 	if (kind === 'map_vote') return voteWords(config as Partial<MapVoteConfig> | null);
+	if (kind === 'team_kill') return sorryWordsOf(config);
 	if (kind === 'chat_command') {
 		const c = config as Partial<ChatCommandConfig> | null;
 		return [c?.command, ...(Array.isArray(c?.aliases) ? c.aliases : [])].filter(
@@ -242,8 +258,9 @@ export function wordsOf(rules: readonly ChatRule[]): Map<string, WordUse> {
 }
 
 /**
- * The words `{commands}` lists: each Chat command's own word and every word that calls staff. Not a
- * Map vote's numbers, which mean something only while a vote is open and are said then.
+ * The words `{commands}` lists: each Chat command's own word, every word that calls staff and a Team
+ * kill limit's first sorry word. Not a Map vote's numbers, which mean something only while a vote is
+ * open and are said then.
  */
 export function listedWords(rules: readonly ChatRule[]): string[] {
 	const out: string[] = [];
@@ -252,7 +269,9 @@ export function listedWords(rules: readonly ChatRule[]): string[] {
 		const words =
 			rule.kind === 'chat_command'
 				? [(rule.config as ChatCommandConfig).command]
-				: chatWords(rule.kind, rule.config);
+				: rule.kind === 'team_kill'
+					? chatWords(rule.kind, rule.config).slice(0, 1)
+					: chatWords(rule.kind, rule.config);
 		for (const w of words) if (w && !out.includes(w)) out.push(w);
 	}
 	return out;
@@ -296,6 +315,8 @@ export type ChatAct = { rule: ChatRule; line: ChatLine; word: string; sends: num
 		| { type: 'call'; cfg: StaffCallConfig; rest: string; report: boolean; ack: boolean }
 		| { type: 'usage'; cfg: StaffCallConfig }
 		| { type: 'wait'; cfg: StaffCallConfig; seconds: number }
+		/** a sorry under a Team kill limit: whether it is whispered back */
+		| { type: 'sorry'; cfg: TeamKillConfig; ack: boolean }
 	);
 
 /** Commands a step let go, by why: for the tests, and nothing else counts them. */
@@ -319,9 +340,10 @@ export function sendsLeft(tracks: ChatTracks, now: number): number {
  * no command, or a word no rule of the server answers, is passed without a trace; a player gets
  * CHAT_COMMANDS_PER_MINUTE answers a minute; a Chat command answers a player (or, said to everyone,
  * the server) once in its wait; a Staff call takes a player's call once in its wait and says so
- * when they call sooner. `budget` is what the look may still send (sendsLeft): an answer that does
- * not fit is let go whole and costs the player nothing, but a call still goes to Discord without
- * its whisper back.
+ * when they call sooner; a sorry under a Team kill limit is taken whenever it comes (the rule
+ * limits how many count). `budget` is what the look may still send (sendsLeft): an answer that does
+ * not fit is let go whole and costs the player nothing, but a call still goes to Discord, and a
+ * sorry still counts, without the whisper back.
  */
 export function chatStep(
 	words: ReadonlyMap<string, WordUse>,
@@ -359,6 +381,13 @@ export function chatStep(
 		if (rule.kind === 'map_vote') {
 			// A vote sends nothing and waits on nothing: whether it counts is the vote's to say.
 			take({ ...base, type: 'vote', option: Number(typed.word), sends: 0 });
+			continue;
+		}
+		if (rule.kind === 'team_kill') {
+			// Whether it takes a team kill back is the rule's memory to say (team-kill-sorry.ts).
+			const cfg = rule.config as TeamKillConfig;
+			const ack = !!(cfg.sorryReply || cfg.sorryRefused) && budget >= 1;
+			take({ ...base, type: 'sorry', cfg, ack, sends: ack ? 1 : 0 });
 			continue;
 		}
 		if (rule.kind === 'chat_command') {

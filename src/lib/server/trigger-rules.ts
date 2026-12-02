@@ -17,6 +17,7 @@ import { validateRestartSkip, type RestartSkipConfig } from './restart-skip';
 import { validateWeatherCycle, type WeatherCycleConfig } from './weather-cycle';
 import { validateDeathWhisper, type DeathWhisperConfig } from './death-whisper';
 import { validateMapVote, type MapVoteConfig } from './map-vote';
+import { validateSorry, type SorryConfig } from './team-kill-sorry';
 import {
 	validateChatCommand,
 	validateStaffCall,
@@ -194,9 +195,10 @@ export interface RestartNoticeConfig {
  * from `warnAt` team kills on (0 = never), a kick at `kickAt` (0 = never). Team kills by a cause
  * in `notCounted` (feed tags, any case) are left out of the count and never acted on, and so are
  * crashes when it holds VEHICLE_CRASH; they stay team kills everywhere else. A rule saved before
- * the list existed has none and leaves out TEAM_KILL_NOT_COUNTED.
+ * the list existed has none and leaves out TEAM_KILL_NOT_COUNTED. With sorry words, a player takes
+ * a team kill back by saying sorry in chat (team-kill-sorry.ts); a rule saved before has none.
  */
-export interface TeamKillConfig {
+export interface TeamKillConfig extends Partial<SorryConfig> {
 	warnAt: number;
 	warnMessage: string;
 	kickAt: number;
@@ -406,7 +408,8 @@ export function validateConfig(kind: TriggerKind, raw: unknown): TriggerConfig {
 				notCounted:
 					c.notCounted === undefined || c.notCounted === null
 						? [...TEAM_KILL_NOT_COUNTED]
-						: causeTags(c.notCounted, 'cause', 'Id.Buildable.BarbedWire')
+						: causeTags(c.notCounted, 'cause', 'Id.Buildable.BarbedWire'),
+				...validateSorry(c)
 			};
 		}
 		case 'seed_reward': {

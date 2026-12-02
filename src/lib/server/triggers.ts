@@ -250,11 +250,13 @@ import {
 	chatWaitOf,
 	isChatKind,
 	listedWords,
+	readsChatRule,
 	wordClash,
 	type ChatCommandConfig,
 	type ChatRule,
 	type StaffCallConfig
 } from './chat-rules';
+import { sorryOn, sorryVars, sorryWhispers, teamKillWhispers, tellsSorry } from './team-kill-sorry';
 import { COMMAND_PREFIX, commandsLine } from '$lib/chat-commands';
 import { MAP_VOTE_MENU_TOKEN } from '$lib/map-vote';
 import {
@@ -315,7 +317,7 @@ const shape = (t: TriggerRow): TriggerView => ({
 	...(t.kind === 'afk_protection' ? { phase: afkPhase(t.state) } : {}),
 	...(t.kind === 'bounty' ? { bounty: openBounty(t) } : {}),
 	...(t.kind === 'live_name' ? { liveName: lastName(t.state) } : {}),
-	...(isChatKind(t.kind) ? { chatWait: chatWaitOf(t.state) } : {})
+	...(readsChatRule(t.kind, t.config) ? { chatWait: chatWaitOf(t.state) } : {})
 });
 
 /** A Live server name rule's last write and latest refusal, as its row shows them. */
@@ -432,9 +434,15 @@ export function ruleNeeds(kind: TriggerKind, config: unknown): [Capability, stri
  * What else a rule needs when it also messages players: a Team balance rule with a whisper, an AFK
  * protection rule with a broadcast, a Kill distance rule's kill with its whisper, an AFK watch with
  * its warning, a Chat command (its reply), a Staff call that whispers anything back. A Map vote says
- * its options and result to the server, and puts the winner next in the config document.
+ * its options and result to the server, and puts the winner next in the config document. A Team
+ * kill limit that lets players say sorry reads the chat, and whispers them back when it has a text.
  */
 function ruleAlsoNeeds(kind: TriggerKind, config: unknown): [Capability, string][] {
+	if (kind === 'team_kill' && sorryOn(config)) {
+		const needs: [Capability, string][] = [['chat.read', 'reads the in-game chat for sorries']];
+		if (sorryWhispers(config)) needs.push(['chat.send', 'whispers players']);
+		return needs;
+	}
 	if (kind === 'chat_command') return [['chat.send', 'messages players']];
 	if (kind === 'map_vote')
 		return [
@@ -479,10 +487,13 @@ export function requireRuleCaps(
 const lockRules = (tx: DbOrTx, serverId: string) =>
 	tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`triggers:${serverId}`}))`);
 
-/** The server's enabled chat rules, oldest first, as the chat step reads them. */
+/**
+ * The server's enabled rules that read the chat, oldest first, as the chat step reads them: its chat
+ * rules, and a Team kill limit that lets players say sorry.
+ */
 export const chatRulesAmong = (rows: readonly TriggerRow[]): ChatRule[] =>
 	rows
-		.filter((r) => r.enabled && isChatKind(r.kind))
+		.filter((r) => r.enabled && readsChatRule(r.kind, r.config))
 		.sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0))
 		.map((r) => ({
 			id: r.id,
@@ -526,10 +537,11 @@ export async function createTrigger(
 	const config = validateConfig(kind, body.config);
 	requireRuleCaps(kind, config, server, access);
 	const name = str(body.name, 60) || TRIGGER_LABELS[kind];
+	const chatty = readsChatRule(kind, config);
 	const row = await env.db.transaction(async (tx) => {
 		// One rule of these kinds per server ($lib/rule-kinds says why). Saves to one server take turns,
 		// so two at once cannot both find none.
-		if (ONE_PER_SERVER.includes(kind) || isChatKind(kind)) await lockRules(tx, server.id);
+		if (ONE_PER_SERVER.includes(kind) || chatty) await lockRules(tx, server.id);
 		if (ONE_PER_SERVER.includes(kind)) {
 			const [other] = await tx
 				.select({ name: triggers.name })
@@ -543,8 +555,12 @@ export async function createTrigger(
 					'duplicate'
 				);
 		}
-		if (isChatKind(kind) && body.enabled)
-			await refuseWordClash(tx, server.id, { id: '', kind, config: config as ChatRule['config'] });
+		if (chatty && body.enabled)
+			await refuseWordClash(tx, server.id, {
+				id: '',
+				kind: kind as ChatRule['kind'],
+				config: config as ChatRule['config']
+			});
 		const [inserted] = await tx
 			.insert(triggers)
 			.values({
@@ -623,18 +639,23 @@ export async function updateTrigger(
 			.where(eq(triggers.id, row.id))
 			.returning();
 	// A chat rule that will be on is checked for a word another one answers, against the row as it
-	// stands once the server's saves have taken their turn (a switch-on beside an edit sees it).
-	const chatKind = isChatKind(row.kind) ? row.kind : null;
+	// stands once the server's saves have taken their turn (a switch-on beside an edit sees it). A
+	// Team kill limit takes its turn too: its sorry words are the server's while it has them.
+	const chatKind = isChatKind(row.kind) || row.kind === 'team_kill' ? row.kind : null;
 	const [updated] = chatKind
 		? await env.db.transaction(async (tx) => {
 				await lockRules(tx, server.id);
 				const [now] = await tx.select().from(triggers).where(eq(triggers.id, row.id)).limit(1);
 				if (!now) throw new ApiError(404, 'Trigger not found.');
-				if (set.enabled ?? now.enabled)
+				const config = set.config ?? now.config;
+				// what it needs, again on the rule as it now stands: a switch-on that took its turn after
+				// an edit gave the rule more to do (sorry words, say) needs that too
+				requireRuleCaps(row.kind, config, server, access);
+				if ((set.enabled ?? now.enabled) && readsChatRule(chatKind, config))
 					await refuseWordClash(tx, server.id, {
 						id: row.id,
-						kind: chatKind,
-						config: (set.config ?? now.config) as ChatRule['config']
+						kind: chatKind as ChatRule['kind'],
+						config: config as ChatRule['config']
 					});
 				return write(tx);
 			})
@@ -3007,6 +3028,9 @@ export async function dryRun(
 		const listed = teamKillNotCounted(c).map((x) => x.toLowerCase());
 		const notCounted = JSON.stringify(listed);
 		const crashes = listed.includes(VEHICLE_CRASH.toLowerCase());
+		// how to say sorry, whispered with each team kill not kicked for, as live
+		const hint = sorryOn(c) ? (c.sorryHint ?? '') : '';
+		const tells = tellsSorry(c.warnMessage, c);
 		// countsForTeamKill over the kill row `k`, with isVehicleCrash in SQL: no cause is no crash
 		const counts = (k: SQL) =>
 			sql`(${k}.cause IS NULL OR lower(${k}.cause) NOT IN (SELECT jsonb_array_elements_text(${notCounted}::text::jsonb)))${
@@ -3051,18 +3075,29 @@ export async function dryRun(
 			}
 			counted++;
 			const stage = teamKillStage(c, Number(r.n));
-			if (!stage) continue;
+			if (!stage && !hint) continue;
 			const v = dryRunVars(
 				server.name,
 				{ name: r.killerName, steamId: r.killerSteamId },
-				{ victim: r.victimName, count: Number(r.n), ...(r.map ? { map: mapName(r.map) } : {}) }
+				{
+					victim: r.victimName,
+					count: Number(r.n),
+					...sorryVars(c),
+					...(r.map ? { map: mapName(r.map) } : {})
+				}
 			);
-			push(
-				new Date(r.ts),
-				stage === 'kick'
-					? `kick ${r.killerName} (${r.killerSteamId}): ${renderTemplate(c.kickReason, v, MAX_REASON)}`
-					: `whisper ${r.killerName}: ${renderTemplate(c.warnMessage, v, MAX_CHAT)}`
-			);
+			if (stage === 'kick')
+				push(
+					new Date(r.ts),
+					`kick ${r.killerName} (${r.killerSteamId}): ${renderTemplate(c.kickReason, v, MAX_REASON)}`
+				);
+			for (const message of teamKillWhispers(
+				stage,
+				renderTemplate(c.warnMessage, v, MAX_CHAT),
+				hint ? renderTemplate(hint, v, MAX_CHAT) : '',
+				tells
+			))
+				push(new Date(r.ts), `whisper ${r.killerName}: ${message}`);
 		}
 		const [feed] = await env.db
 			.select({ configured: sql<boolean>`feed_token_hash IS NOT NULL` })
@@ -3078,6 +3113,10 @@ export async function dryRun(
 		if (left.size)
 			result.notes.push(
 				`Not counted: ${[...left].map(([label, n]) => `${n} by ${label}`).join(', ')}.`
+			);
+		if (sorryOn(c))
+			result.notes.push(
+				'Nothing a player types is kept, so this counts every team kill as if nobody said sorry. Live, each team kill taken back is off the count for the rest of its match.'
 			);
 		return result;
 	}

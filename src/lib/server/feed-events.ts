@@ -37,6 +37,16 @@ import { keptVars, messageVars, serverVars, type MessageVars } from './message-v
 import { mapName } from '$lib/format';
 import { seenAs } from '$lib/anonymous';
 import { countsForTeamKill, MAX_REASON, type TeamKillConfig } from './trigger-rules';
+import {
+	dropHeld,
+	noteCount,
+	noteTeamKills,
+	sorryOn,
+	sorryVars,
+	takenBack,
+	teamKillWhispers,
+	tellsSorry
+} from './team-kill-sorry';
 import { MAX_CHAT } from '$lib/chat';
 import {
 	countsForRate,
@@ -1181,14 +1191,14 @@ interface CauseCount {
  * counts them. Leaving and joining again does not start the count over, and a batch acted on late
  * does not count the ones that came after it. A batch that came in while no match was open (a
  * server's first seconds, or just after its stats were purged) counts with the other such kills
- * of the hour before.
+ * of the hour before. `match` is the match row the batch came in during, null for none.
  */
 async function teamKillsThisMatch(
 	env: Env,
 	serverId: string,
 	batch: KillView[],
 	steamIds: string[]
-): Promise<Map<string, CauseCount[]>> {
+): Promise<{ counts: Map<string, CauseCount[]>; match: number | null }> {
 	// Every kill of a batch was stamped with the match open at receipt (feed.ts); any one says which.
 	const at = new Date(batch[0].ts);
 	const [stamp] = await env.db
@@ -1231,7 +1241,7 @@ async function teamKillsThisMatch(
 		const list = out.get(r.steamId!) ?? out.set(r.steamId!, []).get(r.steamId!)!;
 		list.push({ cause: r.cause, tags: r.tags as string[], n: Number(r.n) });
 	}
-	return out;
+	return { counts: out, match: stamp?.row ?? null };
 }
 
 async function actOnTeamKills(
@@ -1241,7 +1251,8 @@ async function actOnTeamKills(
 	vars: KillerVars
 ): Promise<void> {
 	// Each rule acts on the last team kill of each killer in the batch that it counts; a batch
-	// whose team kills no rule counts reads nothing.
+	// whose team kills no rule counts reads nothing. A team kill the player took back by saying sorry
+	// is off the rule's count for the rest of its match (team-kill-sorry.ts).
 	const rules = (await enabledTriggers(env, serverId))
 		.filter((r) => r.kind === 'team_kill')
 		.map((row) => {
@@ -1253,45 +1264,101 @@ async function actOnTeamKills(
 		.filter((r) => r.byKiller.size);
 	if (!rules.length) return;
 	const out: Evaluation = { intents: [], updates: [] };
-	const counts = await teamKillsThisMatch(env, serverId, teamKills, [
+	const { counts, match } = await teamKillsThisMatch(env, serverId, teamKills, [
 		...new Set(rules.flatMap((r) => [...r.byKiller.keys()]))
 	]);
+	const now = Date.now();
 	for (const { row, cfg, byKiller } of rules) {
+		const sorry = sorryOn(cfg);
+		// how to say sorry, whispered with each team kill not kicked for; unless the warning says it
+		const hint = sorry ? (cfg.sorryHint ?? '') : '';
+		const tells = tellsSorry(cfg.warnMessage, cfg);
+		// held for a sorry before they are counted: a sorry from now on finds them
+		if (sorry)
+			noteTeamKills(
+				serverId,
+				row.id,
+				match,
+				teamKills
+					.filter((k) => countsForTeamKill(cfg, k))
+					.map((k) => ({
+						steamId: k.killer!.steamId,
+						eventId: k.eventId,
+						victim: vars.shown(k.victim.steamId, k.victim.name)
+					})),
+				(cfg.sorrySeconds ?? 0) * 1000,
+				now
+			);
+		// What the rule does goes by the team kills not taken back; what it says and keeps (`{count}`,
+		// the action's row, its last result) is every team kill, so nothing kept tells who said sorry.
 		const acts = [...byKiller].flatMap(([steamId, k]) => {
 			const count = (counts.get(steamId) ?? []).reduce(
 				(n, c) => (countsForTeamKill(cfg, c) ? n + c.n : n),
 				0
 			);
-			const stage = teamKillStage(cfg, count);
-			return stage ? [{ steamId, k, count, kick: stage === 'kick' }] : [];
+			if (sorry) noteCount(row.id, steamId, count);
+			const stage = teamKillStage(
+				cfg,
+				sorry ? Math.max(0, count - takenBack(row.id, steamId, match)) : count
+			);
+			// no sorry takes back the team kill a player is kicked for
+			if (sorry && stage === 'kick') dropHeld(row.id, steamId);
+			// below the warning, a player who may say sorry is told so all the same
+			return stage || hint ? [{ steamId, k, count, stage }] : [];
 		});
 		const stats = await vars.stats(
-			acts.map((a) => ({ steamId: a.steamId, text: a.kick ? cfg.kickReason : cfg.warnMessage }))
+			acts.flatMap((a) =>
+				a.stage === 'kick'
+					? [{ steamId: a.steamId, text: cfg.kickReason }]
+					: [
+							...(a.stage ? [{ steamId: a.steamId, text: cfg.warnMessage }] : []),
+							...(hint ? [{ steamId: a.steamId, text: hint }] : [])
+						]
+			)
 		);
-		for (const { steamId, k, count, kick } of acts) {
+		for (const { steamId, k, count, stage } of acts) {
 			const name = k.killer!.name;
+			const kick = stage === 'kick';
 			// the map the kill was on, which a map change can leave behind the server's
 			// the victim as the killer knows them: under the hidden name in anonymous mode
 			const v = vars.of(k, stats, {
 				victim: vars.shown(k.victim.steamId, k.victim.name),
 				count,
+				...sorryVars(cfg),
 				...(k.map ? { map: mapName(k.map) } : {})
 			});
-			const text = kick
-				? renderTemplate(cfg.kickReason, v, MAX_REASON)
-				: renderTemplate(cfg.warnMessage, v, MAX_CHAT);
-			out.intents.push({
-				trigger: row,
-				action: kick ? 'kick' : 'whisper',
-				params: kick ? { steamId, reason: text } : { steamId, message: text },
-				target: steamId,
-				okMessage: kick
-					? `Kicked ${name} after ${count} team kill${count === 1 ? '' : 's'}`
-					: `Whispered ${name} (${count} team kill${count === 1 ? '' : 's'})`,
-				detail: { name, victim: k.victim.name, count, eventId: k.eventId },
-				steamId,
-				dedupeKey: [row.id, steamId, k.eventId].join(':')
-			});
+			const said = `${count} team kill${count === 1 ? '' : 's'}`;
+			const whispers = teamKillWhispers(
+				stage,
+				renderTemplate(cfg.warnMessage, v, MAX_CHAT),
+				hint ? renderTemplate(hint, v, MAX_CHAT) : '',
+				tells
+			);
+			const sends = kick
+				? [
+						{
+							action: 'kick',
+							params: { steamId, reason: renderTemplate(cfg.kickReason, v, MAX_REASON) }
+						}
+					]
+				: whispers.map((message) => ({ action: 'whisper', params: { steamId, message } }));
+			sends.forEach(({ action, params }, i) =>
+				out.intents.push({
+					trigger: row,
+					action,
+					params,
+					target: steamId,
+					okMessage: kick
+						? `Kicked ${name} after ${said}`
+						: stage
+							? `Whispered ${name} (${said})`
+							: `Whispered ${name} how to say sorry (${said})`,
+					detail: { name, victim: k.victim.name, count, eventId: k.eventId },
+					steamId,
+					// a warning the hint did not fit beside goes first, the hint after it
+					dedupeKey: [row.id, steamId, k.eventId, ...(i ? ['hint'] : [])].join(':')
+				})
+			);
 			out.updates.push({
 				id: row.id,
 				lastFiredAt: new Date(),
