@@ -47,6 +47,7 @@ import {
 import { forgetBounties } from './bounty';
 import { forgetChat } from './chat-look';
 import { forgetVotes } from './map-vote';
+import { forgetSorries } from './team-kill-sorry';
 import { startAliasFill } from './aliases';
 import { forLog, publicMessage } from './http';
 import * as metrics from './metrics';
@@ -251,6 +252,7 @@ async function beat(env: Env): Promise<void> {
 			forgetNameChange();
 			forgetDeathWhispers();
 			forgetChat();
+			forgetSorries();
 		}
 		// Once, in the background: the names the kill feed showed before they were recorded (a fill
 		// that did not finish is tried again a while later).
@@ -307,6 +309,7 @@ async function refreshRoster(env: Env, s: Scheduler, now: number): Promise<void>
 			forgetBounties(m.server.id);
 			forgetChat(m.server.id);
 			forgetVotes(m.server.id);
+			forgetSorries(m.server.id);
 		}
 	if (now - s.expiryAt >= EXPIRY_MS) {
 		s.expiryAt = now;

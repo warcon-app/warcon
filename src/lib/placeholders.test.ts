@@ -16,7 +16,7 @@ import {
 describe('placeholdersFor', () => {
 	test('a message to a player offers the rule’s own, the player, their stats here and across the org, and the server', () => {
 		expect(placeholdersFor('team_kill')).toEqual([
-			{ key: 'own', names: ['victim', 'count'] },
+			{ key: 'own', names: ['victim', 'count', 'command', 'sorries', 'seconds', 'left'] },
 			{ key: 'player', names: [...PLAYER_PLACEHOLDERS] },
 			{ key: 'stats', names: [...STATS_PLACEHOLDERS] },
 			{ key: 'org', names: [...ORG_STATS_PLACEHOLDERS] },

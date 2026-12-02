@@ -92,7 +92,14 @@ export const MESSAGE_RULES: Readonly<Partial<Record<TriggerKind, MessageRule>>> 
 	ping_kick: { fields: ['reason'], own: [], player: true },
 	// how long the player has been idle, and the idle time the rule acts at (both whole minutes)
 	afk_watch: { fields: ['warnMessage', 'reason'], own: ['idle', 'limit'], player: true },
-	team_kill: { fields: ['warnMessage', 'kickReason'], own: ['victim', 'count'], player: true },
+	// the player the team kill was on, the killer's team kills this match; with sorry words, what to
+	// type ("!sorry"), how many a player may take back a match, how soon after a team kill a sorry
+	// counts, and (in the sorry's own whispers back only) what they have left
+	team_kill: {
+		fields: ['warnMessage', 'kickReason', 'sorryHint', 'sorryReply', 'sorryRefused'],
+		own: ['victim', 'count', 'command', 'sorries', 'seconds', 'left'],
+		player: true
+	},
 	two_teams: { fields: ['message'], own: ['team'], player: true },
 	kill_distance: {
 		fields: ['reason'],

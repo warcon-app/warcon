@@ -29,6 +29,28 @@ export const STAFF_CALL_DEFAULTS = {
 	cooldownSeconds: 60
 } as const;
 
+/**
+ * A Team kill limit's sorry ($lib/server/team-kill-sorry.ts) until its organisation writes its own:
+ * the words, how many team kills a player takes back a match, how soon after the kill, how they are
+ * told they can (at each team kill), and what they are whispered when one is taken back and when
+ * none is.
+ */
+export const SORRY_DEFAULTS = {
+	words: ['sorry', 'sry'],
+	perMatch: 2,
+	seconds: 60,
+	hint: 'If that team kill was an accident, type {command} within {seconds} s to take it back.',
+	reply: 'Apology accepted, {name}: that team kill is off your count ({left} left this match).',
+	refused:
+		'Nothing taken back: a sorry counts within {seconds} s of your team kill ({left} left this match).'
+} as const;
+/** The bounds of a sorry's settings: words, team kills taken back a match, seconds after the kill. */
+export const SORRY_LIMITS = {
+	words: 4,
+	perMatch: { min: 1, max: 10 },
+	seconds: { min: 10, max: 600 }
+} as const;
+
 /** How a chat rule's last result starts when an answer of its did not go out. */
 export const NOT_ANSWERED = 'Not answered';
 

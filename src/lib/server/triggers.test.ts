@@ -1,3 +1,4 @@
+import { SORRY_DEFAULTS } from '$lib/chat-commands';
 import { describe, expect, test } from 'bun:test';
 import {
 	broadcastWanted,
@@ -771,7 +772,14 @@ describe('team_kill', () => {
 			warnMessage: 'Careful, {name}: that was a team kill ({count} this match).',
 			kickAt: 4,
 			kickReason: 'Team killing ({count} this match).',
-			notCounted: ['Id.Buildable.BarbedWire']
+			notCounted: ['Id.Buildable.BarbedWire'],
+			// no sorry until it is given words; its settings wait for that with the usual values
+			sorryWords: [],
+			sorryPerMatch: SORRY_DEFAULTS.perMatch,
+			sorrySeconds: SORRY_DEFAULTS.seconds,
+			sorryHint: SORRY_DEFAULTS.hint,
+			sorryReply: SORRY_DEFAULTS.reply,
+			sorryRefused: SORRY_DEFAULTS.refused
 		});
 		expect(validateConfig('team_kill', { kickAt: 3, kickReason: 'Out.' })).toMatchObject({
 			warnAt: 0,
