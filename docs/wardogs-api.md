@@ -390,7 +390,33 @@ is said where it was.
   `[/Script/HighPingKickRuntime.WDHighPingKickSettings]`: `MaxAveragePingMilliseconds` (0: off),
   checked about two minutes after every join, and `bSoftBanKickedPlayers`, which refuses a kicked
   player until the map changes.
-- The event feed's keys, its report (`GET /v1/feed`), the chat and its terms read as they did.
+- **The event feed scrambles a kill's own fields.** From live servers' posts on 2026-12-10, the same
+  names in every kill on every server of the build; the fields each event has, `distance` and
+  `contextTags` read as before, `teamkill` is new, and so are the two factions. In the order sent:
+
+  ```
+  eventId, type ("killed"), eventTime, matchId, mapName,
+  _aaaakbmbgldlnphkmpecg  killerName        _aaaakmcpaghopdhbaipfe  victimName
+  _aaaaiadgbafgpbbnioimn  killerId          _aaaaihpmchabnekkojopa  victimId
+  _aaaangoabmnmbgfnlmogj  killerSteamId     _aaaannjnonkfkpaboncip  victimSteamId
+  _aaaanniikgomppmofgaap  killerFaction     _aaaanicbomeoabfjemlkn  victimFaction
+  teamkill (absent on a death with no distance),
+  _aaaafpjmchpgonokionhp  cause,
+  distance, contextTags (left out when there are none)
+  ```
+
+  Settled on four full servers, 42 kills: the players in the first SteamID field gained 35 kills and 9
+  deaths on the scoreboard meanwhile, those in the second 9 and 42; each faction was its player's 42
+  times of 42. One killer and one victim went by a *name* of seventeen digits, so neither the order nor
+  the look of a value says which field is which. Every other event type reads as it did, so this looks
+  like an accident of the build; whether the next one sends the real names, these or others is not
+  known. Warcon reads both by name (`SCRAMBLED` in `src/lib/server/feed-core.ts`), skips what it does not
+  know and logs its field names once (`killShape`).
+- **The event feed carries the chat.** A new type, `chat_message`: the common fields and `playerName`,
+  `playerId`, `playerSteamId`, `faction`, `hiddenName`, `anonymous`, `channel`, `text`, `rawText`, `ping`,
+  posted to every endpoint the server lists. Warcon drops it unread, as any type it does not know
+  (`src/test/chat-kept-nowhere.test.ts`).
+- The event feed's keys, its report (`GET /v1/feed`), the chat routes and the terms read as they did.
 
 ## ServerSettings.ini keys the server honours
 

@@ -1094,6 +1094,9 @@ waiting; they take their turn behind commands and rules, and the tab waits longe
 while reads fail) and live in that browser tab alone. The panel writes them to no table, puts
 nothing of them in the audit trail or on Discord, and they are gone when the tab closes. The game
 itself keeps only the last lines of the map being played. Raw RCON does not serve the chat routes.
+From 0.3.3 the game also posts each line to every endpoint of the server's [kill feed](#kill-feed);
+the panel drops those lines as they arrive. A server whose file lists other services there sends them
+its players' chat too.
 
 #### Chat commands
 
@@ -1296,10 +1299,14 @@ view can be shared), a **Combat** section on Analytics (kills per bucket, weapon
 top killers with headshot share and team kills), a Combat card on every player dossier (weapons,
 most-killed, nemeses, recent kills and deaths), the names players showed in it that were not their
 own (on their dossiers and in the Players searches), the team-kill trigger and the Bounty rule. Team kills are
-inferred: the feed carries no factions, so Warcon uses the factions it observed for both players
+inferred: Warcon uses the factions it observed for both players
 at that moment. Kills are history and are
 never pruned (a TimescaleDB hypertable with compression where the extension is installed). The
 demo server feeds itself once its feed is turned on.
+
+The 0.3.3 build of the game (CL-548173) sends kills under scrambled field names, which Warcon knows
+for that build. Should an update scramble them otherwise, its kills are skipped rather than guessed
+at, and the log says so once with the fields' names: `kill feed: kills that cannot be read`.
 
 The feed identifies its server by the token alone (the body's `serverId` changes with every
 reboot), so each server has its own. The token is stored encrypted, like the RCON password, and
