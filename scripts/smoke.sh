@@ -403,6 +403,32 @@ check expiry-row '"removal":"expired"' "$R"
 for i in $(seq 1 5); do R=$(req $J1 GET '/api/audit?action=list.expire'); [[ "$R" == *'"action":"list.expire"'* ]] && break; sleep 1; done
 check audit-expire '"action":"list.expire"' "$R"
 
+echo "== queue priority"
+# a group that gives a tier of the join queue: its players go in the server's config in that tier, and
+# hold no slot; on a build from before 0.3.3 they wait, and the server's line says why
+Q1=76561198100000611
+check tier-bad 'tier must be 1 to 5' "$(req $J1 POST /api/orgs/$ORG/slot-groups '{"name":"Bad tier","tier":6}')"
+GQ="{\"name\":\"VIP\",\"servers\":[\"$SID\"],\"tier\":2}"
+R=$(req $J1 POST /api/orgs/$ORG/slot-groups "$GQ"); check tier-group '"tier":2' "$R"
+GID=$(echo "$R" | grep -o '"group":{"id":"[^"]*"' | cut -d'"' -f6)
+check tier-add "\"steamId\":\"$Q1\"" "$(req $J1 POST /api/orgs/$ORG/slot-groups/$GID/entries "{\"steamId\":\"$Q1\"}")"
+check tier-on '"on":true' "$(req $J1 PUT /api/orgs/$ORG/slot-groups/$GID/switch '{"on":true}')"
+check tier-no-slot '0' "$(req $J1 GET /api/servers/$SID/rcon/reserved | grep -c $Q1)"
+intier() { req $J1 GET /api/servers/$SID/rcon/config | grep -cE "Tier=$1,SteamId=[^,]{0,3}$Q1"; }
+if [ "$LIVE" = "1" ]; then
+  check tier-waits 'Queue priority needs game 0.3.3' "$(req $J1 GET /api/orgs/$ORG/lists)"
+  check tier-not-written '0' "$(intier 2)"
+else
+  check tier-written '1' "$(intier 2)"
+  check tier-listed "\"steamId\":\"$Q1\",\"name\":null,\"tier\":2,\"state\":\"applied\",\"group\":\"VIP\"" "$(req $J1 GET /api/servers/$SID/lists/queue)"
+  check tier-changed '"tier":1' "$(req $J1 PATCH /api/orgs/$ORG/slot-groups/$GID '{"tier":1}')"
+  check tier-rewritten '1' "$(intier 1)"
+  check tier-off '"on":false' "$(req $J1 PUT /api/orgs/$ORG/slot-groups/$GID/switch '{"on":false}')"
+  check tier-taken-off '0' "$(intier 1)"
+fi
+check tier-import-editor-denied 'Only an owner' "$(req $J5 GET /api/orgs/$ORG/slot-groups/$GID/import)"
+check page-tier-group '200' "$(pagecode $J1 "/orgs/$ORG/reserved/$GID")"
+
 echo "== analytics"
 sleep 12
 check analytics '"population"' "$(req $J1 GET "/api/servers/$SID/analytics?range=24h")"
