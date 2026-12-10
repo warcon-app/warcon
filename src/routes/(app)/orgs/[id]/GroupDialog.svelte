@@ -6,7 +6,7 @@
 	import { goto, invalidateAll } from '$app/navigation';
 	import { api, errorMessage } from '$lib/api';
 	import { toast } from '$lib/toast.svelte';
-	import { describeSync, tierTurn } from '$lib/lists';
+	import { describeSync, groupGives, tierTurn } from '$lib/lists';
 	import { TIERS, type Tier } from '$lib/queue-doc';
 	import Modal from '$lib/components/Modal.svelte';
 	import type { ListSyncSummary, SlotGroupView } from '$lib/types';
@@ -66,7 +66,7 @@
 				);
 				return;
 			}
-			const res = await api<{ group: SlotGroupView; sync: ListSyncSummary }>(
+			const res = await api<{ group: SlotGroupView; sync: ListSyncSummary; rulesOn: string[] }>(
 				'PATCH',
 				`${base}/${encodeURIComponent(group!.id)}`,
 				mode === 'rename'
@@ -82,6 +82,12 @@
 				'ok',
 				8000
 			);
+			if (res.rulesOn.length)
+				toast(
+					`A rule on ${res.rulesOn.join(', ')} puts its players in ${res.group.name}. Check that its messages say what they get now: ${groupGives(res.group.tier)}.`,
+					'',
+					15_000
+				);
 			await invalidateAll();
 			onclose();
 		} catch (err) {

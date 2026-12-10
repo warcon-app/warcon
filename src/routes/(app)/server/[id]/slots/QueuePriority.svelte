@@ -45,7 +45,11 @@
 				`/api/servers/${encodeURIComponent(serverId)}/lists/queue${qs({ q: q.trim(), offset, limit: PAGE })}`
 			);
 			if (mine !== asked) return;
-			rows = offset ? [...rows, ...d.entries] : d.entries;
+			// someone given a better tier since moves everyone after them down a place, so a page can
+			// start with a player the last one ended with
+			rows = [
+				...new Map([...(offset ? rows : []), ...d.entries].map((r) => [r.steamId, r])).values()
+			];
 			counts = d.counts;
 			total = d.total;
 		} catch (err) {

@@ -416,7 +416,7 @@ check tier-on '"on":true' "$(req $J1 PUT /api/orgs/$ORG/slot-groups/$GID/switch 
 check tier-no-slot '0' "$(req $J1 GET /api/servers/$SID/rcon/reserved | grep -c $Q1)"
 intier() { req $J1 GET /api/servers/$SID/rcon/config | grep -cE "Tier=$1,SteamId=[^,]{0,3}$Q1"; }
 if [ "$LIVE" = "1" ]; then
-  check tier-waits 'Queue priority needs game 0.3.3' "$(req $J1 GET /api/orgs/$ORG/lists)"
+  check tier-waits 'This server takes no queue priority' "$(req $J1 GET /api/orgs/$ORG/lists)"
   check tier-not-written '0' "$(intier 2)"
 else
   check tier-written '1' "$(intier 2)"

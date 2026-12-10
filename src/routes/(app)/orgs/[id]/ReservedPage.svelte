@@ -83,8 +83,35 @@
 		return out;
 	});
 
-	let picked = $derived(entries.filter((e) => !e.member).length);
-	let members = $derived(entries.length - picked);
+	let listed = $derived(entries.filter((e) => !e.member).length);
+	let members = $derived(entries.length - listed);
+	/** entries on the list: more than the page has when it is a long one, which comes newest first */
+	let picked = $derived(
+		Math.max(
+			listed,
+			group
+				? group.entryCount
+				: (lists.lists.find((l) => l.kind === 'reserve')?.entryCount ?? listed)
+		)
+	);
+	let unlisted = $derived(picked - listed);
+	/** one the page does not have, asked for by its whole SteamID */
+	let found = $state<ListEntryView[]>([]);
+	$effect(() => {
+		const id = search.trim();
+		const here = untrack(() => entries.some((e) => e.steamId === id));
+		found = [];
+		if (!unlisted || here || !isSteamId(id)) return;
+		const timer = setTimeout(async () => {
+			try {
+				const res = await api<{ entries: ListEntryView[] }>('GET', `${path}?steamId=${id}`);
+				if (search.trim() === id) found = res.entries.filter((e) => !e.member);
+			} catch (err) {
+				toast(errorMessage(err), 'err');
+			}
+		}, 300);
+		return () => clearTimeout(timer);
+	});
 	let playing = $derived(entries.filter((e) => e.steamId in online).length);
 	/** where the list stands on each server: how many entries the panel has applied there */
 	let standing = $derived(
@@ -110,7 +137,7 @@
 	 * The roster: people playing right now first, then slots handed out by hand, then members.
 	 */
 	let roster = $derived(
-		entries
+		[...entries, ...found.filter((f) => !entries.some((e) => e.id === f.id))]
 			.map((e) => {
 				const live = online[e.steamId];
 				return {
@@ -297,7 +324,7 @@
 		<span class="label-sm">{group ? `In ${group.name}` : 'On the list'}</span>
 		<div class="flex items-baseline gap-2">
 			<span class="font-display text-[34px] leading-none font-semibold tabular"
-				>{entries.length}</span
+				>{picked + members}</span
 			>
 			{#if playing}
 				<span class="ml-auto inline-flex items-center gap-1.5 text-[12.5px] text-ok"
@@ -470,11 +497,16 @@
 				bind:value={search}
 			/>
 			<span class="shrink-0 text-[12.5px] whitespace-nowrap text-mist-600"
-				>{entries.length}
-				{group ? 'player' : 'slot'}{entries.length === 1 ? '' : 's'}</span
+				>{picked + members}
+				{group ? 'player' : 'slot'}{picked + members === 1 ? '' : 's'}</span
 			>
 		</div>
 	</div>
+	{#if unlisted}
+		<p class="mb-3 text-[12.5px] text-mist-400">
+			The newest {listed} are listed. Type anyone else's whole SteamID above to find them.
+		</p>
+	{/if}
 	{#if entries.length}
 		<div class="table-wrap">
 			<table>

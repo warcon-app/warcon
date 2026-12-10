@@ -32,11 +32,13 @@ import {
 	orgServerRefs,
 	parseExpiry,
 	rosterOf,
+	type RosterPage,
 	slotGroupsView,
 	touch,
 	type ServerRef
 } from './lists';
 import { isListOn } from './lists-plan';
+import { chunks } from './lists-sync';
 import { requireSteamId } from './steam';
 import { gateway } from './gateway';
 import { isTier, type Tier } from '$lib/queue-doc';
@@ -276,7 +278,7 @@ export async function updateGroup(
 	org: OrgRow,
 	group: ListRow,
 	body: Record<string, unknown>
-): Promise<{ group: SlotGroupView; sync: ListSyncSummary }> {
+): Promise<{ group: SlotGroupView; sync: ListSyncSummary; rulesOn: string[] }> {
 	const name = body.name !== undefined ? groupName(body.name) : null;
 	const tier = body.tier !== undefined ? groupTier(body.tier) : group.tier;
 	if (name === null && body.servers === undefined && body.tier === undefined)
@@ -328,7 +330,11 @@ export async function updateGroup(
 		(c || tier !== group.tier) && isListOn(group, new Date())
 			? await gateway().syncOrg(env, org)
 			: ({ servers: [] } as ListSyncSummary);
-	return { group: await viewOf(env, org, group.id), sync };
+	// Given a tier in place of a slot, or the other way about: a rule that puts its players here may
+	// still whisper them the other.
+	const swapped = (tier === null) !== (group.tier === null);
+	const rulesOn = swapped ? await serversGivingIn(env, org.id, group.id) : [];
+	return { group: await viewOf(env, org, group.id), sync, rulesOn };
 }
 
 /**
@@ -461,7 +467,7 @@ export async function groupEntriesView(
 	env: Env,
 	org: OrgRow,
 	group: ListRow,
-	opts: { includeRemoved?: boolean } = {}
+	opts: RosterPage = {}
 ): Promise<ListEntryView[]> {
 	return rosterOf(env, org, group, await groupServers(env, group), opts);
 }
@@ -503,7 +509,7 @@ export async function addGroupEntry(
 		detail: {
 			orgId: org.id,
 			org: org.name,
-			kind: 'reserve',
+			kind: group.tier === null ? 'reserve' : 'queue',
 			listId: group.id,
 			groupId: group.id,
 			group: group.name,
@@ -512,7 +518,7 @@ export async function addGroupEntry(
 		}
 	});
 	const sync = await syncIfOn(env, org, group);
-	const entry = (await groupEntriesView(env, org, group)).find((e) => e.id === id)!;
+	const entry = (await groupEntriesView(env, org, group, { steamId })).find((e) => e.id === id)!;
 	return { entry, sync };
 }
 
@@ -554,7 +560,7 @@ export async function removeGroupEntry(
 		detail: {
 			orgId: org.id,
 			org: org.name,
-			kind: 'reserve',
+			kind: group.tier === null ? 'reserve' : 'queue',
 			listId: group.id,
 			groupId: group.id,
 			group: group.name,
@@ -612,7 +618,7 @@ export async function updateGroupEntry(
 					: ' (permanent)'
 				: ''),
 		detail: {
-			kind: 'reserve',
+			kind: group.tier === null ? 'reserve' : 'queue',
 			listId: group.id,
 			groupId: group.id,
 			group: group.name,
@@ -741,22 +747,19 @@ export async function importTiers(
 			)
 			// on the list already: the partial index of active entries (list_entries_active_uidx)
 			.onConflictDoNothing();
-		await tx
-			.insert(serverListState)
-			.values(
-				candidates.flatMap((c) =>
-					c.servers.map((s) => ({
-						serverId: s.serverId,
-						kind: 'queue' as const,
-						steamId: c.steamId,
-						sourceListId: group.id,
-						state: 'applied' as const,
-						attemptedAt: now,
-						updatedAt: now
-					}))
-				)
-			)
-			.onConflictDoNothing();
+		const held = candidates.flatMap((c) =>
+			c.servers.map((s) => ({
+				serverId: s.serverId,
+				kind: 'queue' as const,
+				steamId: c.steamId,
+				sourceListId: group.id,
+				state: 'applied' as const,
+				attemptedAt: now,
+				updatedAt: now
+			}))
+		);
+		for (const some of chunks(held))
+			await tx.insert(serverListState).values(some).onConflictDoNothing();
 		await touch(tx, group.id);
 	});
 	const imported = candidates.length;

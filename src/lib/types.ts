@@ -557,7 +557,7 @@ export interface DossierAction {
 	/** what a hand-sent whisper said */
 	text: string;
 	/** the list a list row is about */
-	list: ListKind | null;
+	list: ListKind | 'queue' | null;
 	/** how long a ban or slot added or changed lasts: null when the row says nothing of it,
 	 *  `{ until: null }` for one with no end */
 	length: { until: string | null } | null;
@@ -775,6 +775,8 @@ export interface ListSyncServer {
 	/** still running in the background when the request returned */
 	pending: boolean;
 	error: string;
+	/** what waits on this server, and why, though the run went well; '' when nothing does */
+	note: string;
 }
 
 export interface ListSyncSummary {

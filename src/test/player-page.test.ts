@@ -56,6 +56,14 @@ describe('what the admin actions table takes from a trail row', () => {
 			length: null
 		});
 		expect(actionParts('rcon.kick', { reason: 42 }).reason).toBe('');
+		// a group may give a tier of the join queue in place of a slot
+		const given = { kind: 'queue', reason: 'VIP', expiresAt: null, group: 'VIP' };
+		expect(actionParts('list.add', given)).toEqual({
+			reason: 'VIP',
+			text: '',
+			list: 'queue',
+			length: { until: null }
+		});
 		expect(actionParts('rcon.kick', null).reason).toBe('');
 		expect(actionParts('rcon.kick', { reason: 'r'.repeat(300) }).reason).toHaveLength(200);
 		expect(actionParts('rcon.whisper', { message: 'm'.repeat(300) }).text).toHaveLength(256);

@@ -960,7 +960,8 @@ filled by the Seeding reward. The strip of groups marks those that give a tier. 
 groups has the better tier; one with a reserved slot as well keeps both, and the slot decides while
 it lasts. When a group that is on is changed from slots to a tier, or to another tier, its servers
 take the one off and put the other on in the same sync. A rule that gives its reward in a group
-(Seeding reward, Bounty) gives what the group gives, and says so.
+(Seeding reward, Bounty) gives what the group gives. Its messages are yours, so changing a group from
+slots to a tier, or back, names the servers with such a rule: check what it tells players there.
 
 A server's Reserved slots tab lists who has which tier on it, the best first, with a search by name
 or SteamID, where it comes from and until when. That is View, as who holds a slot is; which group it
@@ -971,10 +972,12 @@ alone, whatever a group of theirs gives, as a slot placed outside the panel is. 
 on, the organisation's owners are offered those players under **Review and import**: the ones they
 pick go into the group and have its tier from then on.
 
-The game takes at most 10,000 players a server, those given outside the panel included; past that
-the better tiers go in first and the rest are marked failed, with the reason, until there is room. A
-server on an older build has no tiers: the group's players wait there, the page says _Queue priority
-needs game 0.3.3_, and they get theirs at the first sync after it updates.
+The game takes at most 10,000 players a server, those given outside the panel included. When more are
+wanted than there is room for, the better tiers go in first and the others are marked failed, with
+the reason, until there is room; nobody already in is taken out for them. A server on an older
+build has no tiers: the group's players wait there, the page says _This server takes no queue
+priority_, and they get theirs at the first sync after it updates. After each change the panel reads
+the server's list back, so a tier it did not keep is marked failed too.
 
 ### Automation (triggers)
 
@@ -1953,7 +1956,8 @@ A config `text` over 64 KB is more than the game takes at once. `configApply` th
 settings that differ from the server's document, which builds from 0.3.3 take. On an older build, or
 when the change is not such a setting (a comment, the RCON password, a line taken out), it answers
 413 `document_too_large` and why, and nothing is sent. `configValidate` cannot check such a text and
-answers the same.
+answers the same. The panel itself takes a request of 512 KB (`BODY_SIZE_LIMIT`), some 8,000 queue
+priorities in the file; a longer one is a 413 `too_large`.
 
 `whisperMany` reads who is on and whispers each of them in turn, so a faction means whoever is on
 it at that moment. It answers the SteamIDs in three lists: `sent`, `absent` (not on the server, or
@@ -2053,6 +2057,9 @@ Ban and reserve through the panel's lists rather than the `ban` and `reservedAdd
 | `POST /api/servers/:id/lists/reserve/entries`, `DELETE /api/servers/:id/lists/reserve/entries/:steamId`     | _Reserved slots_ on that server: the server's own slots                                                                                                                                    |
 | `GET /api/servers/:id/lists/state`                                                                          | View: every ban and slot on the server by SteamID, which list it comes from, why and until when                                                                                            |
 | `GET /api/servers/:id/lists/queue`                                                                          | View: who has which tier of the join queue, the best first, 100 at a time: `?q=` (a name or SteamID), `offset`, `limit` (500 at most); `counts` has the players of each tier, tier 1 first |
+
+A list is answered newest first, 2,000 entries at a time: `total` says how many there are,
+`?offset=2000` gives the ones after those, and `?steamId=` one player's.
 
 An add takes `{"steamId": "…", "reason": "…", "expiresAt": "2026-10-01T00:00:00Z"}`. `reason`
 (the note, on a reserved slot) is up to 200 characters; `expiresAt` is at least ten seconds and at most

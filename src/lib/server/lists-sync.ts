@@ -71,8 +71,11 @@ export interface Observed {
 	 * list, on a build that has no document or edits both at once). The sync plans against this.
 	 */
 	configured: string[];
-	/** who has which tier of the join queue; empty on a build that has none */
-	queue: Map<string, Tier>;
+	/**
+	 * Who has which tier of the join queue; empty on a build that has none, and null when the
+	 * document that says could not be read, which is not the same as nobody.
+	 */
+	queue: Map<string, Tier> | null;
 }
 
 export interface SyncResult extends ListSyncServer {
@@ -334,7 +337,7 @@ export async function liveObserved(
 		(await ACTIONS.reserved.run(client, {})) as { reserved: string[] }
 	).reserved.filter(isSteamId);
 	let configured = reserved;
-	let queue = new Map<string, Tier>();
+	let queue: Observed['queue'] = null;
 	if (!features?.reservedSlots || features.queueTiers) {
 		try {
 			const { text } = await readConfig(client);
@@ -350,7 +353,7 @@ export async function liveObserved(
 
 /** How many rows go in one statement: some lists have thousands, and a statement takes 65,535 values. */
 const CHUNK = 1000;
-const chunks = <T>(rows: T[]): T[][] =>
+export const chunks = <T>(rows: T[]): T[][] =>
 	Array.from({ length: Math.ceil(rows.length / CHUNK) }, (_, i) =>
 		rows.slice(i * CHUNK, (i + 1) * CHUNK)
 	);
@@ -425,14 +428,16 @@ export async function writeSnapshot(
 					target: [serverReserved.serverId, serverReserved.steamId],
 					set: { configured: sql`excluded.configured`, live: sql`excluded.live`, seenAt: ts }
 				});
+		const queue = observed.queue;
+		if (!queue) return;
 		const had = await tiersOn(tx, serverId);
-		for (const gone of chunks([...had.keys()].filter((id) => !observed.queue.has(id))))
+		for (const gone of chunks([...had.keys()].filter((id) => !queue.has(id))))
 			await tx
 				.delete(serverQueueTiers)
 				.where(
 					and(eq(serverQueueTiers.serverId, serverId), inArray(serverQueueTiers.steamId, gone))
 				);
-		for (const changed of chunks([...observed.queue].filter(([id, tier]) => had.get(id) !== tier)))
+		for (const changed of chunks([...queue].filter(([id, tier]) => had.get(id) !== tier)))
 			await tx
 				.insert(serverQueueTiers)
 				.values(changed.map(([steamId, tier]) => ({ serverId, steamId, tier })))
@@ -566,7 +571,8 @@ export async function reconcileServer(
 		removed: 0,
 		failed: 0,
 		pending: false,
-		error: ''
+		error: '',
+		note: ''
 	};
 	if (org.suspendedAt) return { ...base, skipped: 'suspended', error: 'Organisation suspended.' };
 	const locked = () =>
@@ -584,30 +590,37 @@ async function run(
 	base: SyncResult
 ): Promise<SyncResult> {
 	const now = new Date();
-	const desired = await desiredFor(env, server, org, now);
-	const panelBans = desired.bans.map(({ steamId, listId }) => ({ steamId, listId }));
+	// What the panel placed is read before what its lists want: an import writes both at once, and one
+	// that lands in between must read as someone else's still, never as placed and no longer wanted.
 	const state = await env.db
 		.select()
 		.from(serverListState)
 		.where(eq(serverListState.serverId, server.id));
+	const desired = await desiredFor(env, server, org, now);
+	const panelBans = desired.bans.map(({ steamId, listId }) => ({ steamId, listId }));
 	const [syncRow] = await env.db
 		.select()
 		.from(serverListSync)
 		.where(eq(serverListSync.serverId, server.id))
 		.limit(1);
 
-	// Tiers of the join queue are a setting of builds from 0.3.3. On an older one those wanted wait,
-	// and the server's line on the lists' page says so; a build not asked yet is asked below.
+	// Tiers of the join queue are a setting of builds from 0.3.3. On one that takes none those wanted
+	// wait, and the server's line on the lists' page says so; a build not asked yet is asked below.
+	// What the panel put there while the build took them is still its own to take off: a long list
+	// left in the file would keep everything else from being written to it.
 	let tiers = opts.features?.queueTiers ?? true;
 	const waiting = () => (!tiers && desired.queue.length ? NO_QUEUE_TIERS : '');
-	const planWith = (observed: Observed) =>
-		planSync({
+	const planWith = ({ configured, queue }: Observed) => {
+		const plan = planSync({
 			now,
 			retryAfterMs: RETRY_AFTER_MS,
-			desired: tiers ? desired : { ...desired, queue: [] },
-			observed: { reserved: observed.configured, queue: observed.queue },
-			state: tiers ? state : state.filter((s) => s.kind !== 'queue')
+			// who has a tier there is not known: nothing is concluded from it
+			desired: queue ? desired : { ...desired, queue: [] },
+			observed: { reserved: configured, queue: queue ?? new Map() },
+			state: queue ? state : state.filter((s) => s.kind !== 'queue')
 		});
+		return tiers ? plan : { ...plan, adds: plan.adds.filter((a) => a.kind !== 'queue') };
+	};
 
 	// Plan against what we last saw; before touching the server, look again.
 	let observed = opts.observed ?? (await snapshotObserved(env, server.id));
@@ -620,7 +633,7 @@ async function run(
 		return {
 			...base,
 			ok: true,
-			error: waiting(),
+			note: waiting(),
 			observed: flat(observed),
 			bans: panelBans
 		};
@@ -702,7 +715,8 @@ async function run(
 		added: outcome.added.length,
 		removed: outcome.removed.length,
 		failed: failedNow.length,
-		error: outcome.aborted ?? waiting(),
+		error: outcome.aborted ?? '',
+		note: waiting(),
 		observed: flat(outcome.observed),
 		bans: panelBans
 	};
@@ -734,8 +748,10 @@ interface Outcome {
 	observed: Observed;
 }
 
-const NO_QUEUE_TIERS = "Queue priority needs game 0.3.3; this server's build is older.";
+const NO_QUEUE_TIERS =
+	'This server takes no queue priority: that needs game 0.3.3 and a config file the panel can change.';
 const QUEUE_FULL = `The server has ${MAX_QUEUE.toLocaleString('en')} queue priorities, the most the game takes.`;
+const NOT_KEPT = 'The server did not keep it.';
 const NO_RESERVED_ROUTES =
 	'This server build has no reserved-slot routes and its config document is not writable, so the panel cannot place reserved slots on it.';
 
@@ -769,7 +785,7 @@ async function execute(
 			bans: before.bans,
 			reserved: [...before.reserved],
 			configured: [...before.configured],
-			queue: new Map(before.queue)
+			queue: before.queue && new Map(before.queue)
 		}
 	};
 	const slots = ofKind(plan, 'reserve');
@@ -935,9 +951,11 @@ async function throughDocument(client: WardogsClient, plan: SyncPlan, out: Outco
 }
 
 /**
- * Every tier of the join queue that changes, in one write (see rewrite); the game takes them up at
- * once. It takes MAX_QUEUE players a server, those the panel did not put there among them: past that
- * the better tiers go in and the rest wait as failed until there is room.
+ * Every tier of the join queue that changes, in one write (see rewrite), then one look at what the
+ * server kept: a setting it will not have from RCON it leaves as it was and answers the write as
+ * done, and a tier it did not keep is a failure, not one to write again at every look. It takes
+ * MAX_QUEUE players a server, those the panel did not put there among them: past that the better
+ * tiers go in and the rest wait as failed until there is room.
  */
 async function setTiers(client: WardogsClient, plan: SyncPlan, out: Outcome): Promise<void> {
 	const adds = [...plan.adds].sort((a, b) => a.priority - b.priority);
@@ -945,7 +963,7 @@ async function setTiers(client: WardogsClient, plan: SyncPlan, out: Outcome): Pr
 	let queue = new Map<string, Tier>();
 	let set = new Map<string, Tier>();
 	try {
-		await rewrite(client, (text) => {
+		const written = await rewrite(client, (text) => {
 			const before = queueFromText(text);
 			queue = new Map([...before].filter(([id]) => !removing.has(id)));
 			set = new Map();
@@ -958,10 +976,19 @@ async function setTiers(client: WardogsClient, plan: SyncPlan, out: Outcome): Pr
 				queue.size !== before.size || [...queue].some(([id, tier]) => before.get(id) !== tier);
 			return changed ? queueIntoText(text, set, removing) : null;
 		});
-		out.removed.push(...plan.removes);
+		if (written) {
+			const { text } = await readConfig(client).catch(() => ({ text: null }));
+			if (text !== null) queue = queueFromText(text);
+		}
+		for (const r of plan.removes)
+			if (queue.has(r.steamId))
+				out.failedRemoves.push({ ...r, error: `Could not remove: ${NOT_KEPT}` });
+			else out.removed.push(r);
 		for (const a of adds)
-			if (set.has(a.steamId)) out.added.push(a);
-			else out.failedAdds.push({ ...a, error: `Could not add: ${QUEUE_FULL}` });
+			if (!set.has(a.steamId)) out.failedAdds.push({ ...a, error: `Could not add: ${QUEUE_FULL}` });
+			else if (queue.get(a.steamId) !== a.tier)
+				out.failedAdds.push({ ...a, error: `Could not add: ${NOT_KEPT}` });
+			else out.added.push(a);
 		out.observed.queue = queue;
 	} catch (err) {
 		refusedAll(plan, out, err);
@@ -1194,7 +1221,8 @@ export async function fanOut(env: Env, org: OrgRow): Promise<ListSyncSummary> {
 				removed: 0,
 				failed: 0,
 				pending: true,
-				error: ''
+				error: '',
+				note: ''
 			};
 			const work = reconcileServer(env, server, org, {
 				reason: 'api',
@@ -1217,6 +1245,6 @@ export async function fanOut(env: Env, org: OrgRow): Promise<ListSyncSummary> {
  * worker's own (the server's lists, and the bans the worker enforces) and never leaves.
  */
 export function summaryOf(r: SyncResult): ListSyncServer {
-	const { serverId, serverName, ok, added, removed, failed, pending, error } = r;
-	return { serverId, serverName, ok, added, removed, failed, pending, error };
+	const { serverId, serverName, ok, added, removed, failed, pending, error, note } = r;
+	return { serverId, serverName, ok, added, removed, failed, pending, error, note };
 }

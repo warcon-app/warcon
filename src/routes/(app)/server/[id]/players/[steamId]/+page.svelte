@@ -236,10 +236,10 @@
 		...Object.fromEntries(RULE_KINDS.map((r) => [`trigger.${r.kind}`, r.label]))
 	};
 	const actionLabel = (a: DossierAction) => {
-		const slot = a.list === 'reserve';
-		if (a.action === 'list.add') return slot ? 'slot' : 'ban';
-		if (a.action === 'list.update') return slot ? 'slot changed' : 'ban changed';
-		if (a.action === 'list.remove') return slot ? 'slot withdrawn' : 'unban';
+		const what = a.list === 'reserve' ? 'slot' : a.list === 'queue' ? 'queue priority' : 'ban';
+		if (a.action === 'list.add') return what;
+		if (a.action === 'list.update') return `${what} changed`;
+		if (a.action === 'list.remove') return what === 'ban' ? 'unban' : `${what} withdrawn`;
 		return ACTION_LABEL[a.action] || a.action;
 	};
 	const DAY = 86400_000;

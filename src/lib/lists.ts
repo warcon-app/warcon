@@ -119,5 +119,8 @@ export function describeSync(sync: ListSyncSummary, done: string): string {
 	if (pending.length) parts.push(`Still syncing: ${pending.join(', ')}.`);
 	for (const [phrase, names] of why) parts.push(`Not synced on ${names.join(', ')}: ${phrase}`);
 	if (failed.length) parts.push(`Refused by: ${failed.join(', ')} (see the list page).`);
+	const notes = new Map<string, string[]>();
+	for (const x of s) if (x.note) notes.set(x.note, [...(notes.get(x.note) ?? []), x.serverName]);
+	for (const [note, names] of notes) parts.push(`${names.join(', ')}: ${note}`);
 	return parts.join(' ');
 }

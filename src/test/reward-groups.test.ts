@@ -594,10 +594,23 @@ describe.skipIf(!hasTestDb)('a rule that gives its slots in a reserved-slot grou
 					await rewardTier(env, w.org.id, { scope: 'group', groupId: vip })
 				);
 			expect(await words()).toBe('queue priority for 1 day');
-			await api(w, 'owner', 'PATCH api/orgs/[id]/slot-groups/[groupId]', {
-				params: { id: w.org.id, groupId: vip },
-				body: { tier: null }
+			// a rule that puts its players here may whisper them what the group no longer gives: whoever
+			// changes that is told where, and only when it changes
+			const made = await api(w, 'owner', CREATE, {
+				params: { id: w.server.id },
+				body: seed({ scope: 'group', groupId: vip })
 			});
+			expect(made.status).toBe(201);
+			const change = async (body: Record<string, unknown>) => {
+				const r = await api(w, 'owner', 'PATCH api/orgs/[id]/slot-groups/[groupId]', {
+					params: { id: w.org.id, groupId: vip },
+					body
+				});
+				return (r.body as { rulesOn: string[] }).rulesOn;
+			};
+			expect(await change({ tier: 3 })).toEqual([]);
+			expect(await change({ name: 'VIPs' })).toEqual([]);
+			expect(await change({ tier: null })).toEqual([server.name]);
 			expect(await words()).toBe('a reserved slot for 1 day');
 			expect(await rewardTier(env, w.otherOrg.id, { scope: 'group', groupId: vip })).toBeNull();
 		} finally {

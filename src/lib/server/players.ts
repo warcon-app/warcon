@@ -553,7 +553,9 @@ export function actionParts(
 	const d = detail && typeof detail === 'object' ? (detail as Record<string, unknown>) : {};
 	const text = (v: unknown, max: number) => (typeof v === 'string' ? v.slice(0, max) : '');
 	const list =
-		LIST_ACTIONS.has(action) && (d.kind === 'ban' || d.kind === 'reserve') ? d.kind : null;
+		LIST_ACTIONS.has(action) && (d.kind === 'ban' || d.kind === 'reserve' || d.kind === 'queue')
+			? d.kind
+			: null;
 	const until = d.expiresAt;
 	return {
 		reason: REASONED.has(action) ? text(d.reason, MAX_REASON) : '',

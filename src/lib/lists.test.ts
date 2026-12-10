@@ -11,6 +11,7 @@ const server = (serverName: string, over: Partial<ListSyncServer> = {}): ListSyn
 	failed: 0,
 	pending: false,
 	error: '',
+	note: '',
 	...over
 });
 
@@ -18,6 +19,18 @@ describe('describeSync', () => {
 	test('no servers: they pick it up on the next poll', () => {
 		expect(describeSync({ servers: [] }, 'Banned.')).toBe(
 			'Banned. Servers pick it up on the next poll.'
+		);
+	});
+
+	test('what waits on a server is said beside what landed there', () => {
+		const note = 'This server takes no queue priority.';
+		expect(
+			describeSync(
+				{ servers: [server('Alpha', { note }), server('Bravo'), server('Charlie', { note })] },
+				'Banned.'
+			)
+		).toBe(
+			'Banned. Applied on 3 of 3 servers. Alpha, Charlie: This server takes no queue priority.'
 		);
 	});
 

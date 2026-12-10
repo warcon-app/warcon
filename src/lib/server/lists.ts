@@ -520,13 +520,53 @@ export async function entriesView(
 	env: Env,
 	org: OrgRow,
 	kind: Kind,
-	opts: { includeRemoved?: boolean } = {}
+	opts: RosterPage = {}
 ): Promise<ListEntryView[]> {
 	const list = await listOf(env, org.id, kind);
 	return rosterOf(env, org, list, await orgServerRefs(env, org.id), {
-		includeRemoved: opts.includeRemoved,
-		members: kind === 'reserve' && org.membersReserved && !opts.includeRemoved
+		...opts,
+		members:
+			kind === 'reserve' &&
+			org.membersReserved &&
+			!opts.includeRemoved &&
+			!opts.offset &&
+			!opts.steamId
 	});
+}
+
+/** The most entries of a list in one answer. */
+const ROSTER_PAGE = 2000;
+/** Which of a list's entries: the newest ROSTER_PAGE, those after `offset`, or one player's. */
+export interface RosterPage {
+	includeRemoved?: boolean;
+	offset?: number;
+	steamId?: string;
+}
+
+/** Those settings as a request gives them in its query. */
+export const rosterPage = (query: URLSearchParams): RosterPage => ({
+	includeRemoved: query.get('includeRemoved') === '1',
+	offset: int(query.get('offset'), 0, 0),
+	steamId: str(query.get('steamId'), 32) || undefined
+});
+
+/** How many entries a list has, withdrawn ones among them when asked for. */
+export async function rosterSize(
+	env: Env,
+	listId: string,
+	{ includeRemoved, steamId }: RosterPage = {}
+): Promise<number> {
+	const [{ n }] = await env.db
+		.select({ n: count() })
+		.from(listEntries)
+		.where(
+			and(
+				eq(listEntries.listId, listId),
+				includeRemoved ? undefined : isNull(listEntries.removedAt),
+				steamId ? eq(listEntries.steamId, steamId) : undefined
+			)
+		);
+	return n;
 }
 
 /**
@@ -538,19 +578,22 @@ export async function rosterOf(
 	org: OrgRow,
 	list: ListRow,
 	srv: ServerRef[],
-	opts: { includeRemoved?: boolean; members?: boolean } = {}
+	opts: RosterPage & { members?: boolean } = {}
 ): Promise<ListEntryView[]> {
 	const kind = list.kind;
 	const rows = await env.db
 		.select()
 		.from(listEntries)
 		.where(
-			opts.includeRemoved
-				? eq(listEntries.listId, list.id)
-				: and(eq(listEntries.listId, list.id), isNull(listEntries.removedAt))
+			and(
+				eq(listEntries.listId, list.id),
+				opts.includeRemoved ? undefined : isNull(listEntries.removedAt),
+				opts.steamId ? eq(listEntries.steamId, opts.steamId) : undefined
+			)
 		)
-		.orderBy(desc(listEntries.addedAt))
-		.limit(2000);
+		.orderBy(desc(listEntries.addedAt), desc(listEntries.id))
+		.limit(ROSTER_PAGE)
+		.offset(opts.offset ?? 0);
 	// Members-reserved: slots the org hands its members are shown like entries, but come from
 	// the membership rather than a row someone added.
 	const members = opts.members

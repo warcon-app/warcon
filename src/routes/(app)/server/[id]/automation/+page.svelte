@@ -265,7 +265,7 @@
 								: action === 'bounty_lapse'
 									? 'lapsed'
 									: action === 'bounty_reward'
-										? 'reserved slot'
+										? 'reward'
 										: action === 'rotation_shuffle'
 											? 'shuffle'
 											: action === 'restart_skip'
