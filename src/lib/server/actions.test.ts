@@ -112,7 +112,8 @@ test('capabilities reads the live build CL-499480 route list into feature flags'
 		liveSettings: false,
 		serverId: false,
 		chat: false,
-		feed: false
+		feed: false,
+		queueTiers: false
 	});
 });
 
@@ -162,11 +163,25 @@ test('capabilities keeps every flag on for a build that serves the full console 
 		'GET /v1/chat',
 		'GET /v1/chat/terms',
 		'POST /v1/chat/terms',
-		'GET /v1/feed'
+		'GET /v1/feed',
+		'PATCH /v1/config'
 	];
-	const client: any = { json: async () => ({ routes: full, config: { writable: true } }) };
+	const tiers = {
+		id: 'WDGameSession.QueuePlayerPriorities',
+		section: '/Script/WDGame.WDGameSession',
+		key: 'QueuePlayerPriorities',
+		array: true,
+		editableInRcon: true
+	};
+	const config = { writable: true, edit: '/v1/config' };
+	const client: any = { json: async () => ({ routes: full, config, settings: [tiers] }) };
 	const r: any = await ACTIONS.capabilities.run(client, {});
 	expect(Object.values(r.features).every(Boolean)).toBe(true);
+	// the tiers of the join queue are a setting, not a route: one RCON may change
+	for (const settings of [undefined, [], [{ ...tiers, editableInRcon: false }]]) {
+		const part: any = { json: async () => ({ routes: full, config, settings }) };
+		expect(((await ACTIONS.capabilities.run(part, {})) as any).features.queueTiers).toBe(false);
+	}
 	// Season 3's chat counts only with all three of its routes
 	for (const gone of ['GET /v1/chat', 'GET /v1/chat/terms', 'POST /v1/chat/terms']) {
 		const part: any = {

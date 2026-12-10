@@ -76,6 +76,8 @@ import {
 import { getProfiles, steamEnabled } from './steam';
 import { localSignals, orgServers, type LocalSignals } from './players';
 import { gateway } from './gateway';
+import { groupHolders, groupIn, groupsStanding, rewardTier } from './slot-groups';
+import { SLOT_GROUP_GONE, slotScopeOf, slotTargetOf, type SlotScope } from './slot-scope';
 import type { SessionUser } from './access';
 import type { ServerAccess } from './access-resolve';
 import { CAPABILITY_INFO, type Capability } from '$lib/capabilities';
@@ -364,7 +366,49 @@ export async function listTriggers(env: Env, serverId: string): Promise<TriggerV
 		.from(triggers)
 		.where(eq(triggers.serverId, serverId))
 		.orderBy(asc(triggers.createdAt));
-	return rows.map(shape);
+	const gone = await slotGroupsGone(env, serverId, rows);
+	return rows.map((r) => ({ ...shape(r), ...(gone.has(r.id) ? { slotGroupGone: true } : {}) }));
+}
+
+/**
+ * The reserved-slot group a rule gives its slots in ('' when its settings name none it could
+ * use); null for a rule that gives none in a group.
+ */
+function ruleGroupId(kind: TriggerKind, config: unknown): string | null {
+	if (kind !== 'seed_reward' && kind !== 'bounty') return null;
+	if (kind === 'bounty' && bountyReward(config) !== 'slot') return null;
+	const slot = slotTargetOf(config, kind === 'bounty' ? 'server' : 'org');
+	return slot.scope === 'group' ? (slot.groupId ?? '') : null;
+}
+
+/**
+ * Of a server's rules, the ones whose reserved-slot group is no longer one of its organisation's:
+ * they give no slots until they are pointed somewhere else, and their rows say so to whoever
+ * reads the rules. A server whose rules name no group costs nothing here.
+ */
+async function slotGroupsGone(
+	env: Env,
+	serverId: string,
+	rows: TriggerRow[]
+): Promise<Set<string>> {
+	const named = rows.flatMap((r) => {
+		const groupId = ruleGroupId(r.kind, r.config);
+		return groupId === null ? [] : [{ id: r.id, groupId }];
+	});
+	if (!named.length) return new Set();
+	const [server] = await env.db
+		.select({ orgId: servers.orgId })
+		.from(servers)
+		.where(eq(servers.id, serverId))
+		.limit(1);
+	const standing = server
+		? await groupsStanding(
+				env,
+				server.orgId,
+				named.map((n) => n.groupId)
+			)
+		: new Set<string>();
+	return new Set(named.filter((n) => !standing.has(n.groupId)).map((n) => n.id));
 }
 
 async function triggerOf(env: Env, serverId: string, id: string): Promise<TriggerRow> {
@@ -412,23 +456,25 @@ const RULE_NEEDS: Record<
 	map_vote: ['chat.read', 'reads the in-game chat']
 };
 
-/** What a reserved slot a rule hands out needs: one here, or on the organisation's list. */
-const SLOT_NEEDS: Record<'server' | 'org', [Capability, string]> = {
+/**
+ * What a reserved slot a rule hands out needs: one here, on the organisation's list, or in one of
+ * the organisation's groups (which its editors run, as they do the list).
+ */
+const SLOT_NEEDS: Record<SlotScope, [Capability, string]> = {
 	org: ['lists.reserve', "edits the organisation's reserved-slot list"],
+	group: ['lists.reserve', "edits the organisation's reserved-slot groups"],
 	server: ['slots.manage', 'reserves slots on this server']
 };
 
 /**
- * What one rule needs of whoever saves it. The Seeding reward reserves slots: here, or on the
- * organisation's list. A Kill distance rule flags, warns, kills (and whispers), kicks, or bans:
- * here, or on the organisation's ban list. A Bounty broadcasts, and reserves the claimer a slot when
- * it has a reward. An AFK watch kicks, or flags, which takes Kick as a Name filter's alert does.
+ * What one rule needs of whoever saves it. The Seeding reward reserves slots: here, on the
+ * organisation's list, or in one of its groups. A Kill distance rule flags, warns, kills (and
+ * whispers), kicks, or bans: here, or on the organisation's ban list. A Bounty broadcasts, and
+ * reserves the claimer a slot when it has a reward. An AFK watch kicks, or flags, which takes Kick
+ * as a Name filter's alert does.
  */
 export function ruleNeeds(kind: TriggerKind, config: unknown): [Capability, string] {
-	if (kind === 'seed_reward')
-		return SLOT_NEEDS[
-			(config as Partial<SeedRewardConfig> | null)?.scope !== 'server' ? 'org' : 'server'
-		];
+	if (kind === 'seed_reward') return SLOT_NEEDS[slotScopeOf(config, 'org')];
 	if (kind === 'bounty')
 		return bountyReward(config) === 'slot'
 			? SLOT_NEEDS[bountyScope(config)]
@@ -542,6 +588,23 @@ async function refuseWordClash(
 		);
 }
 
+/**
+ * A rule that gives its slots in a reserved-slot group names one of this server's organisation's:
+ * looked up under that organisation, after the capability check, so an id from anywhere else
+ * (another organisation's group, the default list, a server's own list, a ban list, a group taken
+ * away) is refused before the rule is saved or replayed, and all of them in the same words.
+ */
+export async function requireRuleGroup(
+	env: Env,
+	server: ServerRow,
+	kind: TriggerKind,
+	config: unknown
+): Promise<void> {
+	const groupId = ruleGroupId(kind, config);
+	if (groupId !== null && !(await groupIn(env, server.orgId, groupId)))
+		throw new ApiError(404, 'Group not found.', 'not_found');
+}
+
 export async function createTrigger(
 	env: Env,
 	req: Request,
@@ -554,6 +617,7 @@ export async function createTrigger(
 	const kind = body.kind;
 	const config = validateConfig(kind, body.config);
 	requireRuleCaps(kind, config, server, access);
+	await requireRuleGroup(env, server, kind, config);
 	const name = str(body.name, 60) || TRIGGER_LABELS[kind];
 	const chatty = readsChatRule(kind, config);
 	const row = await env.db.transaction(async (tx) => {
@@ -649,6 +713,10 @@ export async function updateTrigger(
 				? sql`CASE WHEN ${triggers.enabled} THEN ${triggers.state} ELSE NULL END`
 				: undefined;
 	requireRuleCaps(row.kind, set.config ?? row.config, server, access);
+	// Settings saved are checked; a rule switched off or renamed is not held up by a group gone since.
+	if (set.config !== undefined) await requireRuleGroup(env, server, row.kind, set.config);
+	// And saved with a group that stands (or none), it no longer says its group is gone.
+	if (set.config !== undefined && row.lastResult === SLOT_GROUP_GONE) set.lastResult = '';
 	if (!Object.keys(set).length) throw new ApiError(400, 'Nothing to update.');
 	set.updatedAt = new Date();
 	const write = (db: DbOrTx) =>
@@ -2691,12 +2759,33 @@ async function evalSeedReward(
 	const earlier = new Map(closed.map((r) => [r.steamId, r.seconds]));
 	// The whisper names this date; the entry's own expiry is set when the grant is delivered.
 	const expiresAt = new Date(now + cfg.slotDays * 86400_000);
-	const earned = candidates
+	let earned = candidates
 		.map((p) => ({
 			p,
 			seconds: (earlier.get(p.steamId) ?? 0) + Math.floor((ctx.seedMs.get(p.steamId) ?? 0) / 1000)
 		}))
 		.filter((e) => e.seconds >= cfg.minutes * 60);
+	// A slot in a group: whoever the group holds already has theirs, which the server's reserved
+	// list does not show while the group is off or not given to this server. A group that is no
+	// longer the organisation's gets nobody, and no whisper promises a slot: said on the rule, once.
+	let tier: number | null = null;
+	if (cfg.scope === 'group' && earned.length) {
+		const group = await groupIn(env, ctx.server.orgId, cfg.groupId);
+		if (!group) {
+			if (row.lastResult !== SLOT_GROUP_GONE) {
+				row.lastResult = SLOT_GROUP_GONE;
+				out.updates.push({ id: row.id, lastResult: SLOT_GROUP_GONE });
+			}
+			return;
+		}
+		const held = await groupHolders(
+			env,
+			group.id,
+			earned.map((e) => e.p.steamId)
+		);
+		earned = earned.filter((e) => !held.has(e.p.steamId));
+		tier = group.tier;
+	}
 	const stats = await statsFor(
 		read,
 		cfg.message ? earned.map((e) => ({ steamId: e.p.steamId, text: cfg.message })) : []
@@ -2714,7 +2803,7 @@ async function evalSeedReward(
 				name: p.name,
 				reason,
 				slotDays: cfg.slotDays,
-				scope: cfg.scope === 'server' ? 'server' : 'org'
+				...slotTargetOf(cfg, 'org')
 			},
 			target: p.steamId,
 			okMessage: `Reserved a slot for ${p.name}.`,
@@ -2751,7 +2840,7 @@ async function evalSeedReward(
 		out.updates.push({
 			id: row.id,
 			lastFiredAt: ctx.ts,
-			lastResult: `Reserving a slot for ${n === 1 ? last : `${n} players`}`
+			lastResult: `${tier === null ? 'Reserving a slot for' : 'Giving queue priority to'} ${n === 1 ? last : `${n} players`}`
 		});
 }
 
@@ -3605,8 +3694,8 @@ export async function dryRun(
 		// a leave dated to the same moment as a batch comes after it: a player is seen, then gone
 		events.sort((a, b) => a.at - b.at || (a.kind === b.kind ? 0 : a.kind === 'kills' ? -1 : 1));
 		const { outcomes, open } = bountyReplay(c, events);
-		const reward = rewardWords(c);
 		const slot = c.reward === 'slot';
+		const reward = rewardWords(c, slot ? await rewardTier(env, server.orgId, c) : null);
 		const counted = { set: 0, claim: 0, lapse: 0 };
 		for (const o of outcomes) {
 			if (o.at < from.getTime()) continue;
@@ -4082,21 +4171,41 @@ export async function dryRun(
 		const crossed = [...totals]
 			.filter(([, t]) => t.crossedAt !== null)
 			.sort((a, b) => a[1].crossedAt! - b[1].crossedAt!);
+		// As the live rule: a slot in a group passes over whoever the group holds already.
+		let inGroup = new Set<string>();
+		let tier: number | null = null;
+		if (c.scope === 'group') {
+			const group = await groupIn(env, server.orgId, c.groupId);
+			if (group) {
+				tier = group.tier;
+				inGroup = await groupHolders(
+					env,
+					group.id,
+					crossed.map(([steamId]) => steamId)
+				);
+			} else result.notes.push(SLOT_GROUP_GONE);
+		}
+		const where =
+			c.scope === 'server'
+				? 'here'
+				: c.scope === 'group'
+					? "in the rule's reserved-slot group"
+					: 'across the organisation';
 		let held = 0;
 		for (const [steamId, t] of crossed) {
-			if (reserved.has(steamId)) {
+			if (reserved.has(steamId) || inGroup.has(steamId)) {
 				held++;
 				continue;
 			}
 			const at = new Date(t.crossedAt!);
 			push(
 				at,
-				`reserve ${names.get(steamId)} (${steamId}) ${c.scope === 'server' ? 'here' : 'across the organisation'} until ${dateOf(new Date(at.getTime() + c.slotDays * 86400_000))}: ${Math.floor(t.seconds / 60)} min with ${c.lowAt} or fewer on`
+				`${tier === null ? 'reserve' : `queue priority, tier ${tier}, for`} ${names.get(steamId)} (${steamId}) ${where} until ${dateOf(new Date(at.getTime() + c.slotDays * 86400_000))}: ${Math.floor(t.seconds / 60)} min with ${c.lowAt} or fewer on`
 			);
 		}
 		const lowMinutes = Math.round(stretches.reduce((n, l) => n + (l.to - l.from), 0) / 60_000);
 		result.notes.push(
-			`The server was at or under ${c.lowAt} players for ${lowMinutes} min of the window; ${totals.size} player${totals.size === 1 ? '' : 's'} earned seed time${held ? `, ${held} of those who reached ${c.minutes} min already hold a reserved slot and would be skipped` : ''}.`
+			`The server was at or under ${c.lowAt} players for ${lowMinutes} min of the window; ${totals.size} player${totals.size === 1 ? '' : 's'} earned seed time${held ? `, ${held} of those who reached ${c.minutes} min already hold ${tier === null ? 'a reserved slot' : 'a slot or are in the group'} and would be skipped` : ''}.`
 		);
 		result.notes.push(
 			`Replayed over the last 24 hours only; the live rule adds up seed time over ${c.windowDays} day${c.windowDays === 1 ? '' : 's'}, so it can also fire for players this replay does not show.`

@@ -10,7 +10,7 @@
 import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
 import type { Env } from './env';
 import type { DbOrTx } from './db';
-import { outbox, triggers, type OutboxRow } from './db/schema';
+import { outbox, triggers, type ListRow, type OutboxRow, type ServerRow } from './db/schema';
 import { storable, storableText } from './db/storable';
 import { actionNamed, ACTIONS } from './actions';
 import { GameError, WardogsClient } from './rcon';
@@ -31,7 +31,9 @@ import {
 import { SWITCH_BACK, switchBack } from './switch-cooldown';
 import { allMemory, memoryOf } from './observe';
 import { grantEntry, listOf, serverListOf } from './lists';
-import { getOrg, getServer } from './access';
+import { groupIn, groupReaches } from './slot-groups';
+import { SLOT_GROUP_GONE, slotTargetOf, type SlotScope, type SlotTarget } from './slot-scope';
+import { getOrg, getServer, type OrgRow } from './access';
 import { gateway } from './gateway';
 import { deliveries } from './metrics';
 import { NAME_FLAG } from './name-filter';
@@ -659,13 +661,68 @@ async function deliverOne(env: Env, row: OutboxRow): Promise<'held' | 'refused' 
 	}
 }
 
+/** The list a rule's slot is written to, and what the row says of it. */
+interface SlotList {
+	list: ListRow;
+	scope: SlotScope;
+	/** "…already has a reserved slot <where>": the group is not named, its name is its editors' */
+	where: string;
+	/** what it gives counts on this server now: always, but for a group off or not given to it */
+	counts: boolean;
+	/** the tier of the join queue a group gives in place of a slot; null for a slot */
+	tier: number | null;
+	/** the group, for the organisation's own JSON webhooks */
+	group: { id: string; name: string } | null;
+}
+
+/**
+ * Where a rule's reserved slot goes: this server's own list, the organisation's, or the group the
+ * rule names. The group is found under the server's organisation as it is at this moment, never
+ * taken from the queued row: one taken away since, or one of an organisation the server is no
+ * longer in, is no list at all (null), and nothing is written anywhere.
+ */
+async function slotListFor(
+	env: Env,
+	server: ServerRow,
+	org: OrgRow,
+	slot: SlotTarget
+): Promise<SlotList | null> {
+	if (slot.scope === 'group') {
+		const group = await groupIn(env, org.id, slot.groupId);
+		if (!group) return null;
+		return {
+			list: group,
+			scope: 'group',
+			where: "in the rule's reserved-slot group",
+			counts: await groupReaches(env, group, server.id),
+			tier: group.tier,
+			group: { id: group.id, name: group.name }
+		};
+	}
+	const here = slot.scope === 'server';
+	return {
+		list: here ? await serverListOf(env, server, 'reserve') : await listOf(env, org.id, 'reserve'),
+		scope: slot.scope,
+		where: here ? `on ${server.name}` : `in ${org.name}`,
+		counts: true,
+		tier: null,
+		group: null
+	};
+}
+
+/** What a rule's list gives a player, as the outcome of a delivery words it. */
+const gift = (to: SlotList): string =>
+	to.tier === null ? 'a reserved slot' : `queue priority, tier ${to.tier},`;
+
 /**
  * A Seeding reward is a panel action, not a game request: the player goes on the server's own
- * reserved list, or the organisation's, for the rule's number of days from now. The seeded
- * server is nudged to sync at once; with an org-wide slot the org's other servers pick the entry
- * up on their own next sync, as they would an expiry, so a burst of grants is never a burst of
- * fan-outs across the org. Earned slots do not go stale, so the age cut-off does not apply, and
- * the grant needs no server memory (the roster may still be loading after a start).
+ * reserved list, the organisation's, or the reserved-slot group the rule names, for the rule's
+ * number of days from now. The seeded server is nudged to sync at once; with an org-wide slot
+ * or a group's the other servers pick the entry up on their own next sync, as they would an
+ * expiry, so a burst of grants is never a burst of fan-outs across the org. A group that is off,
+ * or not given to this server, holds the entry until it counts somewhere. Earned slots do not go
+ * stale, so the age cut-off does not apply, and the grant needs no server memory (the roster may
+ * still be loading after a start).
  */
 async function deliverSeedReward(env: Env, row: OutboxRow): Promise<void> {
 	const p = row.params as {
@@ -674,7 +731,9 @@ async function deliverSeedReward(env: Env, row: OutboxRow): Promise<void> {
 		reason: string;
 		slotDays: number;
 		/** missing on rows from before the rule had a scope: those went org-wide */
-		scope?: 'server' | 'org';
+		scope?: SlotScope;
+		/** the group, on a row whose scope is 'group' */
+		groupId?: string;
 	};
 	stats.inFlight++;
 	try {
@@ -683,28 +742,23 @@ async function deliverSeedReward(env: Env, row: OutboxRow): Promise<void> {
 		const server = m?.server ?? (await getServer(env, row.serverId));
 		const org = m?.org ?? (server ? await getOrg(env, server.orgId) : null);
 		if (!server || !org) return await finish(env, row, 'skipped', 'Server no longer exists.');
-		const here = p.scope === 'server';
-		const list = here
-			? await serverListOf(env, server, 'reserve')
-			: await listOf(env, org.id, 'reserve');
+		const to = await slotListFor(env, server, org, slotTargetOf(p, 'org'));
+		if (!to) return await finish(env, row, 'skipped', SLOT_GROUP_GONE);
 		const expiresAt = new Date(Date.now() + p.slotDays * 86400_000);
-		const { id: entryId, added } = await grantEntry(env, list, {
+		const { id: entryId, added } = await grantEntry(env, to.list, {
 			steamId: p.steamId,
 			reason: p.reason,
 			expiresAt,
 			addedByName: `trigger: ${row.triggerName}`
 		});
 		// The next sync puts the slot on the server; remember it now so the rule does not grant
-		// it again before the next snapshot.
-		m?.reserved.add(p.steamId);
+		// it again before the next snapshot. (What a group gives is no slot here while it does not
+		// count here, and never when it is a tier of the join queue: the rule passes over its holder
+		// by the group's own entries.)
+		if (to.counts && to.tier === null) m?.reserved.add(p.steamId);
 		if (!added)
-			return await finish(
-				env,
-				row,
-				'skipped',
-				`${p.steamId} already has a reserved slot ${here ? `on ${server.name}` : `in ${org.name}`}.`
-			);
-		if (m) {
+			return await finish(env, row, 'skipped', `${p.steamId} already has ${gift(to)} ${to.where}.`);
+		if (m && to.counts) {
 			m.syncAt = 0;
 			gateway().observeSoon(row.serverId, { lists: true });
 		}
@@ -719,7 +773,9 @@ async function deliverSeedReward(env: Env, row: OutboxRow): Promise<void> {
 						org: { id: org.id, name: org.name },
 						server: { id: server.id, name: server.name },
 						player: { steamId: p.steamId, name: p.name },
-						scope: here ? 'server' : 'org',
+						scope: to.scope,
+						group: to.group,
+						tier: to.tier,
 						expiresAt,
 						days: p.slotDays,
 						rule: { id: row.triggerId, name: row.triggerName },
@@ -735,7 +791,9 @@ async function deliverSeedReward(env: Env, row: OutboxRow): Promise<void> {
 			env,
 			row,
 			'delivered',
-			`Reserved a slot for ${p.name} until ${expiresAt.toISOString().slice(0, 10)}.`
+			to.tier === null
+				? `Reserved a slot for ${p.name} until ${expiresAt.toISOString().slice(0, 10)}.`
+				: `Gave ${p.name} ${gift(to)} until ${expiresAt.toISOString().slice(0, 10)}.`
 		);
 	} catch (err) {
 		if (err instanceof LostOwnership) return; // the lease sweep marks it unknown
@@ -749,10 +807,11 @@ async function deliverSeedReward(env: Env, row: OutboxRow): Promise<void> {
 }
 
 /**
- * A claimed bounty's slot, like a Seeding reward's: the claimer goes on this server's reserved list or
- * the organisation's for the rule's number of days from now, and the server is nudged to sync. A
- * claimer who already holds a slot there that ends sooner has it made to last as long; one whose slot
- * lasts as long or longer (or for good) keeps it as it is. Won slots do not go stale.
+ * A claimed bounty's slot, like a Seeding reward's: the claimer goes on this server's reserved list,
+ * the organisation's, or the reserved-slot group the rule names, for the rule's number of days from
+ * now, and the server is nudged to sync. A claimer who already holds a slot there that ends sooner
+ * has it made to last as long; one whose slot lasts as long or longer (or for good) keeps it as it
+ * is. Won slots do not go stale.
  */
 async function deliverBountyReward(env: Env, row: OutboxRow): Promise<void> {
 	const p = row.params as {
@@ -760,7 +819,9 @@ async function deliverBountyReward(env: Env, row: OutboxRow): Promise<void> {
 		name: string;
 		reason: string;
 		slotDays: number;
-		scope: 'server' | 'org';
+		scope: SlotScope;
+		/** the group, on a row whose scope is 'group' */
+		groupId?: string;
 	};
 	stats.inFlight++;
 	try {
@@ -769,14 +830,12 @@ async function deliverBountyReward(env: Env, row: OutboxRow): Promise<void> {
 		const server = m?.server ?? (await getServer(env, row.serverId));
 		const org = m?.org ?? (server ? await getOrg(env, server.orgId) : null);
 		if (!server || !org) return await finish(env, row, 'skipped', 'Server no longer exists.');
-		const here = p.scope !== 'org';
-		const list = here
-			? await serverListOf(env, server, 'reserve')
-			: await listOf(env, org.id, 'reserve');
+		const to = await slotListFor(env, server, org, slotTargetOf(p, 'server'));
+		if (!to) return await finish(env, row, 'skipped', SLOT_GROUP_GONE);
 		const expiresAt = new Date(Date.now() + p.slotDays * 86400_000);
 		const { added, lengthened } = await grantEntry(
 			env,
-			list,
+			to.list,
 			{
 				steamId: p.steamId,
 				reason: p.reason,
@@ -790,11 +849,12 @@ async function deliverBountyReward(env: Env, row: OutboxRow): Promise<void> {
 				env,
 				row,
 				'skipped',
-				`${p.name} already holds a reserved slot ${here ? `on ${server.name}` : `in ${org.name}`} that lasts as long or longer.`
+				`${p.name} already holds ${gift(to)} ${to.where} that lasts as long or longer.`
 			);
-		// The next sync puts the slot on the server; this server syncs at its next look.
-		m?.reserved.add(p.steamId);
-		if (m) {
+		// The next sync puts the slot on the server; this server syncs at its next look. (What a group
+		// gives that does not count here is nothing for it to sync; a tier of the queue is no slot.)
+		if (m && to.counts) {
+			if (to.tier === null) m.reserved.add(p.steamId);
 			m.syncAt = 0;
 			gateway().observeSoon(row.serverId, { lists: true });
 		}
@@ -804,8 +864,10 @@ async function deliverBountyReward(env: Env, row: OutboxRow): Promise<void> {
 			row,
 			'delivered',
 			added
-				? `Reserved a slot for ${p.name} until ${until}.`
-				: `${p.name}'s reserved slot now lasts until ${until}.`
+				? to.tier === null
+					? `Reserved a slot for ${p.name} until ${until}.`
+					: `Gave ${p.name} ${gift(to)} until ${until}.`
+				: `${p.name}'s ${to.tier === null ? 'reserved slot' : 'queue priority'} now lasts until ${until}.`
 		);
 	} catch (err) {
 		if (err instanceof LostOwnership) return; // the lease sweep marks it unknown

@@ -31,8 +31,11 @@ import { getProfiles, isSteamId, steamEnabled, type SteamProfileRow } from './st
 import { accountAgeDays, assessRisk, namesResemble, type Risk, type RiskPerformance } from './risk';
 import { riskPerformanceFor } from './leaderboards';
 import { MAX_REASON, type SeedRewardConfig } from './trigger-rules';
+import { groupIn } from './slot-groups';
+import { slotScopeOf } from './slot-scope';
 import { MAX_CHAT } from '$lib/chat';
 import { DEFAULT_BAN_MESSAGE } from '$lib/ban-message';
+import { isTier } from '$lib/queue-doc';
 import type {
 	DossierAction,
 	DossierView,
@@ -550,7 +553,9 @@ export function actionParts(
 	const d = detail && typeof detail === 'object' ? (detail as Record<string, unknown>) : {};
 	const text = (v: unknown, max: number) => (typeof v === 'string' ? v.slice(0, max) : '');
 	const list =
-		LIST_ACTIONS.has(action) && (d.kind === 'ban' || d.kind === 'reserve') ? d.kind : null;
+		LIST_ACTIONS.has(action) && (d.kind === 'ban' || d.kind === 'reserve' || d.kind === 'queue')
+			? d.kind
+			: null;
 	const until = d.expiresAt;
 	return {
 		reason: REASONED.has(action) ? text(d.reason, MAX_REASON) : '',
@@ -569,7 +574,10 @@ export function actionParts(
 /**
  * Where the player stands with this server's Seeding reward, added up as the rule does it: seed
  * time banked here over the rule's window, by sessions that ended in it and the one still open.
- * The rule's terms are how the server is run, so only those who hold Automation here see them.
+ * The rule's terms are how the server is run, so only those who hold Automation here see them. A
+ * rule that gives its slots in a reserved-slot group names it, and says whether the group holds
+ * the player already, only to those who edit the organisation's reserved slots: a group's name
+ * and who is in it are theirs.
  */
 async function seedProgress(
 	env: Env,
@@ -593,6 +601,24 @@ async function seedProgress(
 	if (!rule) return null;
 	const c = rule.config as SeedRewardConfig;
 	const from = new Date(now.getTime() - c.windowDays * 86400_000);
+	const scope = slotScopeOf(c, 'org');
+	const group =
+		scope === 'group' && access.caps.has('lists.reserve')
+			? await groupIn(env, server.orgId, c.groupId)
+			: null;
+	const [inGroup] = group
+		? await env.db
+				.select({ expiresAt: listEntries.expiresAt })
+				.from(listEntries)
+				.where(
+					and(
+						eq(listEntries.listId, group.id),
+						eq(listEntries.steamId, steamId),
+						isNull(listEntries.removedAt)
+					)
+				)
+				.limit(1)
+		: [];
 	const [[seed], [slot]] = await Promise.all([
 		env.db.execute<{ seconds: string | null }>(sql`
 			SELECT SUM(seed_seconds) AS seconds FROM player_sessions
@@ -606,7 +632,8 @@ async function seedProgress(
 			                  AND r.live) AS held,
 			       bool_or(e.expires_at IS NULL) AS endless, MAX(e.expires_at) AS until
 			  FROM server_lists sl
-			  JOIN lists l ON l.id = sl.list_id AND l.kind = 'reserve' AND l.archived_at IS NULL
+			  JOIN lists l ON l.id = sl.list_id AND l.kind = 'reserve' AND l.tier IS NULL
+			              AND l.archived_at IS NULL
 			              AND (l.on_from IS NULL OR l.on_from <= ${now})
 			              AND (l.on_until IS NULL OR l.on_until > ${now})
 			  JOIN list_entries e ON e.list_id = l.id AND e.steam_id = ${steamId}
@@ -619,7 +646,14 @@ async function seedProgress(
 		lowAt: c.lowAt,
 		untilFull: !!c.untilFull,
 		slotDays: c.slotDays,
-		scope: c.scope === 'server' ? 'server' : 'org',
+		scope,
+		group: group
+			? {
+					name: group.name,
+					tier: isTier(group.tier) ? group.tier : null,
+					held: inGroup ? { until: inGroup.expiresAt?.toISOString() ?? null } : null
+				}
+			: null,
 		seconds: num(seed?.seconds),
 		holdsSlot: slot?.held
 			? { until: slot.endless || !slot.until ? null : new Date(slot.until).toISOString() }

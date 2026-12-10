@@ -37,7 +37,8 @@ const FEATURES: Features = {
 	liveSettings: true,
 	serverId: true,
 	chat: false,
-	feed: false
+	feed: false,
+	queueTiers: false
 };
 
 /** A game that lists nothing and refuses every change with its own text. */

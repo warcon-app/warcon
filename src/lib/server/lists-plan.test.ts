@@ -61,13 +61,18 @@ const state = (p: Partial<StateLike> & Pick<StateLike, 'kind' | 'steamId'>): Sta
 	...p
 });
 
-const input = (p: Partial<PlanInput> = {}): PlanInput => ({
+const input = (
+	p: {
+		desired?: Partial<PlanInput['desired']>;
+		observed?: Partial<PlanInput['observed']>;
+		state?: StateLike[];
+	} = {}
+): PlanInput => ({
 	now,
 	retryAfterMs: 5 * 60_000,
-	desired: { bans: [], reserved: [] },
-	observed: { reserved: [] },
-	state: [],
-	...p
+	desired: { bans: [], reserved: [], queue: [], ...p.desired },
+	observed: { reserved: [], queue: new Map(), ...p.observed },
+	state: p.state ?? []
 });
 
 const ban = (steamId: string, reason = '') => ({ steamId, reason, listId: 'L' });
@@ -79,7 +84,7 @@ describe('planSync', () => {
 	test('wanted and absent → add', () => {
 		const p = planSync(input({ desired: want('1') }));
 		expect(p.adds).toEqual([
-			{ kind: 'reserve', steamId: '1', listId: 'L', reason: '', priority: 1 }
+			{ kind: 'reserve', steamId: '1', listId: 'L', reason: '', priority: 1, tier: null }
 		]);
 		expect(p.removes).toEqual([]);
 	});
@@ -215,10 +220,107 @@ describe('desiredOf', () => {
 	});
 });
 
+describe('tiers of the join queue', () => {
+	test('the best tier any group gives counts, of the first by name where two give it', () => {
+		const want = desiredOf([
+			entry('1', 'g-zulu', { listName: 'Zulu', tier: 2 }),
+			entry('1', 'g-alpha', { listName: 'Alpha', tier: 4 }),
+			entry('2', 'g-mike', { listName: 'Mike', tier: 2 }),
+			entry('2', 'g-zulu', { listName: 'Zulu', tier: 2 })
+		]);
+		expect(want.queue).toEqual([
+			{ steamId: '1', listId: 'g-zulu', tier: 2 },
+			{ steamId: '2', listId: 'g-mike', tier: 2 }
+		]);
+		expect(want.reserved).toEqual([]);
+	});
+
+	test('a slot and a tier are both wanted, each from the list that gives it', () => {
+		const want = desiredOf([
+			entry('1', 'org', { isDefault: true }),
+			entry('1', 'g-vip', { listName: 'VIP', tier: 1 })
+		]);
+		expect(want.reserved.map((r) => [r.steamId, r.listId])).toEqual([['1', 'org']]);
+		expect(want.queue).toEqual([{ steamId: '1', listId: 'g-vip', tier: 1 }]);
+	});
+
+	const tier = (steamId: string, tier: 1 | 2 | 3 | 4 | 5) => ({ steamId, listId: 'G', tier });
+	const ours = (steamId: string, p: Partial<StateLike> = {}) =>
+		state({ kind: 'queue', steamId, sourceListId: 'G', ...p });
+
+	test('absent is added, ours in another tier is put right, ours in the right one is left', () => {
+		const p = planSync(
+			input({
+				desired: { queue: [tier('1', 2), tier('2', 2), tier('3', 2)] },
+				observed: {
+					queue: new Map([
+						['2', 5],
+						['3', 2]
+					])
+				},
+				state: [ours('2'), ours('3')]
+			})
+		);
+		expect(p.adds).toEqual([
+			{ kind: 'queue', steamId: '1', listId: 'G', reason: '', priority: 2, tier: 2 },
+			{ kind: 'queue', steamId: '2', listId: 'G', reason: '', priority: 2, tier: 2 }
+		]);
+		expect([p.removes, p.confirms, p.deletes, p.local]).toEqual([[], [], [], []]);
+	});
+
+	test('one given theirs outside the panel keeps it, whatever tier a group gives', () => {
+		const p = planSync(
+			input({
+				desired: { queue: [tier('1', 1), tier('2', 3)] },
+				observed: {
+					queue: new Map([
+						['1', 4],
+						['2', 3],
+						['9', 1]
+					])
+				}
+			})
+		);
+		expect([p.adds, p.removes]).toEqual([[], []]);
+		expect(p.local).toEqual([
+			{ kind: 'queue', steamId: '1' },
+			{ kind: 'queue', steamId: '2' }
+		]);
+	});
+
+	test('ours no longer wanted is taken off, or its row dropped when the server has not got it', () => {
+		const p = planSync(
+			input({ observed: { queue: new Map([['1', 1]]) }, state: [ours('1'), ours('2')] })
+		);
+		expect(p.removes).toEqual([{ kind: 'queue', steamId: '1' }]);
+		expect(p.deletes).toEqual([{ kind: 'queue', steamId: '2' }]);
+	});
+
+	test('a tier refused waits before it is tried again', () => {
+		const failed = ours('1', { state: 'failed', attemptedAt: new Date(now.getTime() - 60_000) });
+		const at = (attemptedAt: Date) =>
+			planSync(input({ desired: { queue: [tier('1', 1)] }, state: [{ ...failed, attemptedAt }] }));
+		expect(at(failed.attemptedAt!).adds).toEqual([]);
+		expect(at(new Date(now.getTime() - 6 * 60_000)).adds).toHaveLength(1);
+	});
+
+	test('a slot and a tier of one player are told apart', () => {
+		const p = planSync(
+			input({
+				desired: { reserved: [slot('1')] },
+				observed: { reserved: ['1'], queue: new Map([['1', 2]]) },
+				state: [state({ kind: 'reserve', steamId: '1' }), ours('1')]
+			})
+		);
+		expect(p.adds).toEqual([]);
+		expect(p.removes).toEqual([{ kind: 'queue', steamId: '1' }]);
+	});
+});
+
 const entry = (
 	steamId: string,
 	listId: string,
-	p: Partial<Pick<DesiredEntry, 'serverId' | 'isDefault' | 'listName' | 'reason'>> = {}
+	p: Partial<Pick<DesiredEntry, 'serverId' | 'isDefault' | 'listName' | 'reason' | 'tier'>> = {}
 ): DesiredEntry => ({
 	kind: 'reserve',
 	steamId,
@@ -227,6 +329,7 @@ const entry = (
 	serverId: null,
 	isDefault: false,
 	listName: p.isDefault ? 'Default' : p.serverId ? 'Server' : 'Group',
+	tier: null,
 	...p
 });
 

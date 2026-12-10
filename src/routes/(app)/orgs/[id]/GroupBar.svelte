@@ -1,11 +1,11 @@
 <script lang="ts">
-	// A reserved-slot group's controls, in one bar above its players: whether it is on and where,
-	// switching it, its window, its servers, its name, and taking it away.
+	// A reserved-slot group's controls, in one bar above its players: whether it is on, where and what
+	// it gives, switching it, its window, its servers, its name, and taking it away.
 	import { goto, invalidateAll } from '$app/navigation';
 	import { api, errorMessage } from '$lib/api';
 	import { toast } from '$lib/toast.svelte';
 	import { confirmDialog } from '$lib/confirm.svelte';
-	import { describeSync, groupState } from '$lib/lists';
+	import { describeSync, groupGives, groupState } from '$lib/lists';
 	import Badge from '$lib/components/Badge.svelte';
 	import GroupSwitchDialog from './GroupSwitchDialog.svelte';
 	import GroupDialog from './GroupDialog.svelte';
@@ -34,7 +34,7 @@
 				: 'no servers'
 	);
 	let switching = $state(false);
-	let editing = $state<'rename' | 'servers' | null>(null);
+	let editing = $state<'rename' | 'servers' | 'gives' | null>(null);
 	let busy = $state(false);
 
 	/** switch off now, or (a window set for later) on now until the end it was set to */
@@ -65,7 +65,11 @@
 	async function remove() {
 		if (
 			!(await confirmDialog(
-				`Remove ${group.name}? It is switched off for good and its name is free again; its players and history stay in the audit trail. Live servers keep its slots until their next restart.`,
+				`Remove ${group.name}? It is switched off for good and its name is free again; its players and history stay in the audit trail. ${
+					group.tier
+						? 'Its players lose their queue priority at once.'
+						: 'Live servers keep its slots until their next restart.'
+				}`,
 				{ okLabel: 'Remove group', danger: true }
 			))
 		)
@@ -93,8 +97,8 @@
 	<div class="flex min-w-0 flex-wrap items-center gap-2.5">
 		<Badge tone={shown.tone}>{shown.text}</Badge>
 		<span class="text-[13px]"
-			>{shown.kind === 'off' ? 'for' : 'on'} <b>{where}</b>{#if group.leaving}<span
-					class="text-mist-400"
+			>{shown.kind === 'off' ? 'for' : 'on'} <b>{where}</b>, gives
+			<b>{groupGives(group.tier)}</b>{#if group.leaving}<span class="text-mist-400"
 					>, {group.leaving} slot{group.leaving === 1 ? '' : 's'} running until restart</span
 				>{/if}</span
 		>
@@ -121,6 +125,7 @@
 		<button class="btn btn-sm" disabled={busy} onclick={() => (editing = 'servers')}
 			>Servers…</button
 		>
+		<button class="btn btn-sm" disabled={busy} onclick={() => (editing = 'gives')}>Gives…</button>
 		<button class="btn btn-sm" disabled={busy} onclick={() => (editing = 'rename')}>Rename</button>
 		<button class="btn btn-sm btn-danger" disabled={busy} onclick={remove}>Remove</button>
 	</div>

@@ -128,6 +128,8 @@ const MATRIX: Record<string, Policy | typeof PER_LIST> = {
 	'POST api/orgs/[id]/slot-groups/[groupId]/entries': 'lists:reserve',
 	'PATCH api/orgs/[id]/slot-groups/[groupId]/entries/[steamId]': 'lists:reserve',
 	'DELETE api/orgs/[id]/slot-groups/[groupId]/entries/[steamId]': 'lists:reserve',
+	'GET api/orgs/[id]/slot-groups/[groupId]/import': 'listsOwner',
+	'POST api/orgs/[id]/slot-groups/[groupId]/import': 'listsOwner',
 
 	// a server: run by its org's owners
 	'GET api/servers': 'user',
@@ -151,6 +153,7 @@ const MATRIX: Record<string, Policy | typeof PER_LIST> = {
 	'GET api/servers/[id]/matches': 'cap:server.view',
 	'GET api/servers/[id]/matches/[matchId]': 'cap:server.view',
 	'GET api/servers/[id]/lists/state': 'cap:server.view',
+	'GET api/servers/[id]/lists/queue': 'cap:server.view',
 	'GET api/servers/[id]/players/[steamId]': 'cap:server.view',
 	'GET api/servers/[id]/players/[steamId]/career': 'cap:server.view',
 	'POST api/servers/[id]/players/[steamId]/steam': 'cap:server.view',

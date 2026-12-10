@@ -4,6 +4,7 @@ import type { OrgRole } from '$lib/server/access';
 import type { BuiltinRole, Capability } from '$lib/capabilities';
 import type { BanReason } from '$lib/ban-reasons';
 import type { ManualRestart } from '$lib/uptime';
+import type { Tier } from '$lib/queue-doc';
 
 export type { OrgRole, Capability, BuiltinRole };
 
@@ -100,6 +101,8 @@ export interface Features {
 	chat: boolean;
 	/** GET /v1/feed: the game's report on its kill feed (Season 2 on) */
 	feed: boolean;
+	/** the tiers of the join queue are a setting RCON may change (0.3.3 on) */
+	queueTiers: boolean;
 }
 
 export interface FactionScore {
@@ -554,22 +557,38 @@ export interface DossierAction {
 	/** what a hand-sent whisper said */
 	text: string;
 	/** the list a list row is about */
-	list: ListKind | null;
+	list: ListKind | 'queue' | null;
 	/** how long a ban or slot added or changed lasts: null when the row says nothing of it,
 	 *  `{ until: null }` for one with no end */
 	length: { until: string | null } | null;
 }
 
+/** One of the organisation's reserved-slot groups, as a rule that hands out slots may name it. */
+export interface RuleSlotGroup {
+	id: string;
+	name: string;
+	/** switched on now: off, its slots count nowhere until it is switched on */
+	on: boolean;
+	/** given to the server the rule is on */
+	here: boolean;
+	/** the tier of the join queue it gives in place of a slot; null for a slot */
+	tier: Tier | null;
+}
+
 /** Where a player stands with a server's Seeding reward, as the rule adds it up. */
 export interface SeedRewardProgress {
 	/** the rule's terms: `minutes` of seed time over the last `windowDays` earn a slot for
-	 *  `slotDays`, here or on every server of the org */
+	 *  `slotDays`, here, on every server of the org, or in one of its reserved-slot groups */
 	minutes: number;
 	windowDays: number;
 	lowAt: number;
 	untilFull: boolean;
 	slotDays: number;
-	scope: 'server' | 'org';
+	scope: 'server' | 'org' | 'group';
+	/** the reserved-slot group a rule with that scope gives its slots in, and the player's entry in
+	 *  it if it holds them already (`until` null for one with no end); null for any other rule, for
+	 *  a group that is gone, and for whoever does not edit the organisation's reserved slots */
+	group: { name: string; tier: Tier | null; held: { until: string | null } | null } | null;
 	/** seed time banked on this server in the window */
 	seconds: number;
 	/** a reserved slot the player holds here, which the rule passes over them for; `until` when
@@ -622,6 +641,11 @@ export interface TriggerView {
 	phase?: { on: boolean; since: string | null; why: string } | null;
 	/** a Bounty rule's open bounty: on whom, the run that set it, and when */
 	bounty?: { steamId: string; name: string; streak: number; setAt: string } | null;
+	/**
+	 * on a rule that gives its slots in a reserved-slot group which is no longer one of the
+	 * organisation's (as its rule list reads it): it gives none until it is pointed elsewhere
+	 */
+	slotGroupGone?: boolean;
 	/**
 	 * a Live server name rule's last write (the name and when) and why the latest try wrote nothing
 	 * ('' when it did); `restored` once its own name went back after it was switched off
@@ -751,6 +775,8 @@ export interface ListSyncServer {
 	/** still running in the background when the request returned */
 	pending: boolean;
 	error: string;
+	/** what waits on this server, and why, though the run went well; '' when nothing does */
+	note: string;
 }
 
 export interface ListSyncSummary {
@@ -804,6 +830,8 @@ export interface OrgListsView {
 export interface SlotGroupView {
 	id: string;
 	name: string;
+	/** the tier of the join queue it gives its players (1 is let in first); null: a reserved slot */
+	tier: Tier | null;
 	/** on right now */
 	on: boolean;
 	/** when the window opens; null when it is open since it was switched on, or there is none */
@@ -824,6 +852,18 @@ export interface ImportCandidate {
 	steamId: string;
 	name: string | null;
 	servers: { serverId: string; serverName: string; reason: string; bannedBy: string }[];
+}
+
+/**
+ * A player given a tier of the join queue outside the panel, whom a group's owner may take over:
+ * the servers of the group's that have them, and in which tier.
+ */
+export interface TierCandidate {
+	steamId: string;
+	name: string | null;
+	/** in the group already, and left in the tier the server had them in until taken over */
+	inGroup: boolean;
+	servers: { serverId: string; serverName: string; tier: Tier }[];
 }
 
 /** One ban as the server's Bans page shows it. */
@@ -857,6 +897,29 @@ export interface ReservedSlotState {
 	group: string | null;
 	/** when the panel lifts the slot; null for a permanent one (or one not managed) */
 	expiresAt: string | null;
+}
+
+/** One player's tier of a server's join queue, as its Reserved slots page shows it. */
+export interface QueueTierView {
+	steamId: string;
+	/** last name seen on the org's servers, else the Steam persona, else null */
+	name: string | null;
+	/** the tier they have there; while it waits to be put there, the one they are to have */
+	tier: Tier;
+	state: ListEntryState;
+	/** the organisation's group it comes from, for staff; null otherwise, and for a local one */
+	group: string | null;
+	/** when the panel lifts it; null for a permanent one (or one the panel did not give) */
+	expiresAt: string | null;
+}
+
+/** Who has which tier of a server's join queue: the best tiers first, a page at a time. */
+export interface ServerQueueView {
+	/** players per tier, tier 1 first, whatever was searched for */
+	counts: number[];
+	/** how many match the search (all, without one) */
+	total: number;
+	entries: QueueTierView[];
 }
 
 /** Per-server view of which bans and reserved slots the org lists manage; for the players page. */

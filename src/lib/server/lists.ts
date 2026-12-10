@@ -10,7 +10,7 @@
 // (slot-groups.ts), which reach the servers they are given to while they are switched on.
 import { and, asc, count, desc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { Env } from './env';
-import { ApiError, newId, str } from './http';
+import { ApiError, int, newId, str } from './http';
 import { writeAudit } from './audit';
 import {
 	getOrg,
@@ -30,6 +30,7 @@ import {
 	serverListState,
 	serverListSync,
 	serverLists,
+	serverQueueTiers,
 	serverReserved,
 	servers,
 	steamProfiles,
@@ -37,6 +38,7 @@ import {
 	type ListRow
 } from './db/schema';
 import { DEFAULT_BAN_MESSAGE } from '$lib/ban-message';
+import { isTier, TIERS, type Tier } from '$lib/queue-doc';
 import { banReasonsFor } from './ban-reasons';
 import { requireSteamId } from './steam';
 import { desiredFor, memberSlots, summaryOf } from './lists-sync';
@@ -54,8 +56,10 @@ import type {
 	OrgListsView,
 	BanState,
 	PlayerBanView,
+	QueueTierView,
 	ReservedSlotState,
 	ServerListsState,
+	ServerQueueView,
 	SlotGroupView
 } from '$lib/types';
 
@@ -226,7 +230,7 @@ export async function namesFor(
 	return out;
 }
 
-type Standing = { state: ListEntryState; error: string; managed: boolean };
+export type Standing = { state: ListEntryState; error: string; managed: boolean };
 
 /**
  * Where each SteamID stands on each server. A reserved slot: a state row means Warcon put it
@@ -281,6 +285,56 @@ export async function standings(
 	for (const r of state)
 		out.get(r.serverId)?.set(r.steamId, {
 			state: placedState(r.state, configured.has(`${r.serverId}:${r.steamId}`)),
+			error: r.error,
+			managed: true
+		});
+	return out;
+}
+
+/**
+ * Where each SteamID of a group that gives a tier stands on each server: applied once the server has
+ * them in that tier or a better one another group gives, pending until then, failed with the
+ * reason; local when they were given a tier there outside the panel, which it leaves as it is.
+ */
+export async function tierStandings(
+	env: Env,
+	tier: number,
+	serverIds: string[],
+	steamIds: string[]
+): Promise<Map<string, Map<string, Standing>>> {
+	const out = new Map<string, Map<string, Standing>>(serverIds.map((id) => [id, new Map()]));
+	if (!serverIds.length || !steamIds.length) return out;
+	const [seen, state] = await Promise.all([
+		env.db
+			.select()
+			.from(serverQueueTiers)
+			.where(
+				and(
+					inArray(serverQueueTiers.serverId, serverIds),
+					inArray(serverQueueTiers.steamId, steamIds)
+				)
+			),
+		env.db
+			.select()
+			.from(serverListState)
+			.where(
+				and(
+					eq(serverListState.kind, 'queue'),
+					inArray(serverListState.serverId, serverIds),
+					inArray(serverListState.steamId, steamIds)
+				)
+			)
+	]);
+	const has = new Map(seen.map((r) => [`${r.serverId}:${r.steamId}`, r.tier]));
+	for (const r of seen)
+		out.get(r.serverId)?.set(r.steamId, {
+			state: 'local',
+			error: r.tier === tier ? '' : `tier ${r.tier} there`,
+			managed: false
+		});
+	for (const r of state)
+		out.get(r.serverId)?.set(r.steamId, {
+			state: placedState(r.state, (has.get(`${r.serverId}:${r.steamId}`) ?? Infinity) <= tier),
 			error: r.error,
 			managed: true
 		});
@@ -407,6 +461,7 @@ export async function slotGroupsView(
 		.orderBy(sql`lower(${lists.name})`);
 	if (!groups.length) return [];
 	const ids = groups.map((g) => g.id);
+	const slotIds = groups.filter((g) => g.tier === null).map((g) => g.id);
 	const [counts, subs, leaving] = await Promise.all([
 		env.db
 			.select({ listId: listEntries.listId, n: count() })
@@ -434,7 +489,7 @@ export async function slotGroupsView(
 			)
 			.where(
 				and(
-					inArray(listEntries.listId, ids),
+					inArray(listEntries.listId, slotIds),
 					isNull(listEntries.removedAt),
 					eq(serverReserved.live, true),
 					eq(serverReserved.configured, false)
@@ -448,6 +503,7 @@ export async function slotGroupsView(
 	return groups.map((g) => ({
 		id: g.id,
 		name: g.name,
+		tier: isTier(g.tier) ? g.tier : null,
 		on: isListOn(g, now),
 		onFrom: iso(g.onFrom),
 		onUntil: iso(g.onUntil),
@@ -464,13 +520,53 @@ export async function entriesView(
 	env: Env,
 	org: OrgRow,
 	kind: Kind,
-	opts: { includeRemoved?: boolean } = {}
+	opts: RosterPage = {}
 ): Promise<ListEntryView[]> {
 	const list = await listOf(env, org.id, kind);
 	return rosterOf(env, org, list, await orgServerRefs(env, org.id), {
-		includeRemoved: opts.includeRemoved,
-		members: kind === 'reserve' && org.membersReserved && !opts.includeRemoved
+		...opts,
+		members:
+			kind === 'reserve' &&
+			org.membersReserved &&
+			!opts.includeRemoved &&
+			!opts.offset &&
+			!opts.steamId
 	});
+}
+
+/** The most entries of a list in one answer. */
+const ROSTER_PAGE = 2000;
+/** Which of a list's entries: the newest ROSTER_PAGE, those after `offset`, or one player's. */
+export interface RosterPage {
+	includeRemoved?: boolean;
+	offset?: number;
+	steamId?: string;
+}
+
+/** Those settings as a request gives them in its query. */
+export const rosterPage = (query: URLSearchParams): RosterPage => ({
+	includeRemoved: query.get('includeRemoved') === '1',
+	offset: int(query.get('offset'), 0, 0),
+	steamId: str(query.get('steamId'), 32) || undefined
+});
+
+/** How many entries a list has, withdrawn ones among them when asked for. */
+export async function rosterSize(
+	env: Env,
+	listId: string,
+	{ includeRemoved, steamId }: RosterPage = {}
+): Promise<number> {
+	const [{ n }] = await env.db
+		.select({ n: count() })
+		.from(listEntries)
+		.where(
+			and(
+				eq(listEntries.listId, listId),
+				includeRemoved ? undefined : isNull(listEntries.removedAt),
+				steamId ? eq(listEntries.steamId, steamId) : undefined
+			)
+		);
+	return n;
 }
 
 /**
@@ -482,19 +578,22 @@ export async function rosterOf(
 	org: OrgRow,
 	list: ListRow,
 	srv: ServerRef[],
-	opts: { includeRemoved?: boolean; members?: boolean } = {}
+	opts: RosterPage & { members?: boolean } = {}
 ): Promise<ListEntryView[]> {
 	const kind = list.kind;
 	const rows = await env.db
 		.select()
 		.from(listEntries)
 		.where(
-			opts.includeRemoved
-				? eq(listEntries.listId, list.id)
-				: and(eq(listEntries.listId, list.id), isNull(listEntries.removedAt))
+			and(
+				eq(listEntries.listId, list.id),
+				opts.includeRemoved ? undefined : isNull(listEntries.removedAt),
+				opts.steamId ? eq(listEntries.steamId, opts.steamId) : undefined
+			)
 		)
-		.orderBy(desc(listEntries.addedAt))
-		.limit(2000);
+		.orderBy(desc(listEntries.addedAt), desc(listEntries.id))
+		.limit(ROSTER_PAGE)
+		.offset(opts.offset ?? 0);
 	// Members-reserved: slots the org hands its members are shown like entries, but come from
 	// the membership rather than a row someone added.
 	const members = opts.members
@@ -511,7 +610,9 @@ export async function rosterOf(
 	const serverIds = srv.map((s) => s.id);
 	const [names, byServer] = await Promise.all([
 		namesFor(env, serverIds, [...rows.map((r) => r.steamId), ...members.map((m) => m.steamId)]),
-		standings(env, kind, serverIds, ids)
+		list.tier === null
+			? standings(env, kind, serverIds, ids)
+			: tierStandings(env, list.tier, serverIds, ids)
 	]);
 	const now = new Date();
 	const perServer = (steamId: string) =>
@@ -955,7 +1056,8 @@ export async function importCandidates(env: Env, org: OrgRow): Promise<ImportCan
 				isNull(listEntries.removedAt)
 			)
 		);
-	const kindOf = new Map(listRows.map((l) => [l.id, l.kind]));
+	// a group that gives a tier holds nobody's slot: a player in one may still have a slot to adopt
+	const kindOf = new Map(listRows.map((l) => [l.id, l.tier === null ? l.kind : 'queue']));
 	const listed = new Set(active.map((a) => `${kindOf.get(a.listId)}:${a.steamId}`));
 	const managed = new Set(state.map((s) => `${s.kind}:${s.steamId}:${s.serverId}`));
 	const groups = new Map<string, ImportCandidate>();
@@ -1191,7 +1293,10 @@ export async function serverListsState(
 			.select({ steamId: serverReserved.steamId })
 			.from(serverReserved)
 			.where(and(eq(serverReserved.serverId, server.id), eq(serverReserved.configured, true))),
-		env.db.select().from(serverListState).where(eq(serverListState.serverId, server.id)),
+		env.db
+			.select()
+			.from(serverListState)
+			.where(and(eq(serverListState.serverId, server.id), eq(serverListState.kind, 'reserve'))),
 		env.db.select().from(serverListSync).where(eq(serverListSync.serverId, server.id)).limit(1),
 		listsRoleFor(env, user, server.orgId)
 	]);
@@ -1239,8 +1344,7 @@ export async function serverListsState(
 	const inDocument = new Set(reserved.map((r) => r.steamId));
 	for (const r of reserved) out.reserved[r.steamId] = slot('local', false);
 	for (const s of state)
-		if (s.kind === 'reserve')
-			out.reserved[s.steamId] = slot(placedState(s.state, inDocument.has(s.steamId)), true);
+		out.reserved[s.steamId] = slot(placedState(s.state, inDocument.has(s.steamId)), true);
 	// wanted but not yet on the server
 	const org = (await getOrg(env, server.orgId)) ?? {
 		membersReserved: false,
@@ -1349,4 +1453,101 @@ export async function serverListsState(
 		}
 	}
 	return out;
+}
+
+/** Players of a queue view in one answer, unless fewer are asked for; and the most. */
+const QUEUE_PAGE = 100;
+const QUEUE_PAGE_MAX = 500;
+
+/**
+ * Who has which tier of a server's join queue: what the server has, and what its groups want there
+ * and is still on its way. Best tiers first, a page at a time (a server takes 10,000 players);
+ * `q` finds players by SteamID or name. That a player has a tier is View, like a reserved slot;
+ * the group it comes from is for those who manage slots here or edit the org's reserved slots.
+ */
+export async function serverQueueView(
+	env: Env,
+	server: ServerRow,
+	user: SessionUser,
+	access: ServerAccess,
+	opts: { q?: unknown; offset?: unknown; limit?: unknown } = {}
+): Promise<ServerQueueView> {
+	const org = (await getOrg(env, server.orgId)) ?? {
+		membersReserved: false,
+		banMessage: DEFAULT_BAN_MESSAGE
+	};
+	const [seen, state, { queue: wanted }, role] = await Promise.all([
+		env.db.select().from(serverQueueTiers).where(eq(serverQueueTiers.serverId, server.id)),
+		env.db
+			.select({ steamId: serverListState.steamId, state: serverListState.state })
+			.from(serverListState)
+			.where(and(eq(serverListState.serverId, server.id), eq(serverListState.kind, 'queue'))),
+		desiredFor(env, server, org),
+		listsRoleFor(env, user, server.orgId)
+	]);
+	const want = new Map(wanted.map((w) => [w.steamId, w]));
+	const placed = new Map(state.map((s) => [s.steamId, s.state]));
+	const all = new Map<string, QueueTierView>();
+	const row = (steamId: string, tier: Tier, state: ListEntryState) =>
+		all.set(steamId, { steamId, name: null, tier, state, group: null, expiresAt: null });
+	for (const { steamId, tier } of seen)
+		if (isTier(tier)) row(steamId, tier, placed.has(steamId) ? 'applied' : 'local');
+	for (const w of wanted) {
+		const on = all.get(w.steamId);
+		// one given theirs outside the panel keeps it; one the panel has yet to move reads as on its way
+		if (on?.state === 'local' || on?.tier === w.tier) continue;
+		row(w.steamId, w.tier, placed.get(w.steamId) === 'failed' ? 'failed' : 'pending');
+	}
+
+	const q = str(opts.q, 80).toLowerCase();
+	const ids = [...all.keys()];
+	const servers = (await orgServerRefs(env, server.orgId)).map((s) => s.id);
+	// a SteamID is found without anyone's name
+	const named = q && !/^\d+$/.test(q) ? await namesFor(env, servers, ids) : null;
+	const found = [...all.values()]
+		.filter((r) => !q || r.steamId.includes(q) || named?.get(r.steamId)?.toLowerCase().includes(q))
+		.sort((a, b) => a.tier - b.tier || a.steamId.localeCompare(b.steamId));
+	const from = int(opts.offset, 0, 0);
+	const entries = found.slice(from, from + int(opts.limit, QUEUE_PAGE, 1, QUEUE_PAGE_MAX));
+
+	const pageIds = entries.map((e) => e.steamId);
+	const listIds = [...new Set(entries.flatMap((e) => want.get(e.steamId)?.listId ?? []))];
+	const staff = !!role?.kinds.includes('reserve') || access.caps.has('slots.manage');
+	const [names, groups, ends] = await Promise.all([
+		named ?? namesFor(env, servers, pageIds),
+		staff && listIds.length
+			? env.db
+					.select({ id: lists.id, name: lists.name })
+					.from(lists)
+					.where(inArray(lists.id, listIds))
+			: [],
+		listIds.length
+			? env.db
+					.select({
+						listId: listEntries.listId,
+						steamId: listEntries.steamId,
+						expiresAt: listEntries.expiresAt
+					})
+					.from(listEntries)
+					.where(
+						and(
+							inArray(listEntries.listId, listIds),
+							inArray(listEntries.steamId, pageIds),
+							isNull(listEntries.removedAt)
+						)
+					)
+			: []
+	]);
+	const groupName = new Map(groups.map((g) => [g.id, g.name]));
+	const endOf = new Map(ends.map((e) => [`${e.listId}:${e.steamId}`, e.expiresAt]));
+	for (const e of entries) {
+		e.name = names.get(e.steamId) ?? null;
+		const w = want.get(e.steamId);
+		if (!w || e.state === 'local') continue;
+		e.group = groupName.get(w.listId) ?? null;
+		e.expiresAt = iso(endOf.get(`${w.listId}:${e.steamId}`));
+	}
+	const counts: number[] = TIERS.map(() => 0);
+	for (const r of all.values()) counts[r.tier - 1]++;
+	return { counts, total: found.length, entries };
 }

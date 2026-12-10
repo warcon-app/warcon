@@ -1,9 +1,12 @@
 // The pure half of the org-list sync: given what an org wants on a server, what the server has,
 // and what the panel put there earlier, decide what to add, remove and record. No I/O, so it is
 // unit-tested directly; lists-sync.ts does the game-server calls and the database writes.
+import type { Tier } from '$lib/queue-doc';
 import type { ListKind } from '$lib/types';
 
 export type Kind = ListKind;
+/** What a state row and a step of a plan are about: a list's kind, or a tier of the join queue. */
+export type PlanKind = Kind | 'queue';
 
 export interface GameFailure {
 	status: number;
@@ -61,6 +64,8 @@ export interface DesiredEntry {
 	isDefault: boolean;
 	/** the list's name, which orders groups */
 	listName: string;
+	/** the tier of the join queue a group gives in place of a slot; null for every other list */
+	tier: Tier | null;
 }
 
 /**
@@ -80,17 +85,20 @@ export const isListOn = (
 const attribution = (r: DesiredEntry): number => (r.serverId !== null ? 2 : r.isDefault ? 0 : 1);
 
 /**
- * The bans and reserved slots a server's lists want on it, one per player and kind: a player on
- * several lists is wanted once, from the org's default list, else the first group by name, else
- * the server's own, so taking them off one list leaves the others in force (the next sync
- * re-attributes the slot, which is no game call).
+ * The bans, reserved slots and queue tiers a server's lists want on it, one per player and kind: a
+ * player on several lists is wanted once, from the org's default list, else the first group by
+ * name, else the server's own, so taking them off one list leaves the others in force (the next
+ * sync re-attributes the slot, which is no game call). Of the tiers their groups give, the best
+ * counts. A slot and a tier are both wanted: the slot decides while it lasts.
  */
 export function desiredOf(rows: DesiredEntry[]): {
 	bans: DesiredBan[];
 	reserved: DesiredReserve[];
+	queue: DesiredTier[];
 } {
 	const bans = new Map<string, DesiredBan>();
 	const reserved = new Map<string, DesiredReserve>();
+	const queue = new Map<string, DesiredTier>();
 	const ordered = [...rows].sort(
 		(a, b) =>
 			attribution(a) - attribution(b) ||
@@ -103,6 +111,12 @@ export function desiredOf(rows: DesiredEntry[]): {
 				bans.set(r.steamId, { steamId: r.steamId, reason: r.reason, listId: r.listId });
 			continue;
 		}
+		if (r.tier !== null) {
+			const best = queue.get(r.steamId);
+			if (!best || r.tier < best.tier)
+				queue.set(r.steamId, { steamId: r.steamId, listId: r.listId, tier: r.tier });
+			continue;
+		}
 		// a slot goes in as early as the most pressing list that wants it
 		const priority =
 			r.serverId !== null ? PRIORITY.server : r.isDefault ? PRIORITY.org : PRIORITY.group;
@@ -110,7 +124,11 @@ export function desiredOf(rows: DesiredEntry[]): {
 		if (held) held.priority = Math.min(held.priority, priority);
 		else reserved.set(r.steamId, { steamId: r.steamId, listId: r.listId, member: false, priority });
 	}
-	return { bans: [...bans.values()], reserved: [...reserved.values()] };
+	return {
+		bans: [...bans.values()],
+		reserved: [...reserved.values()],
+		queue: [...queue.values()]
+	};
 }
 
 /**
@@ -129,8 +147,14 @@ export interface DesiredReserve {
 	priority: number;
 }
 
+export interface DesiredTier {
+	steamId: string;
+	listId: string;
+	tier: Tier;
+}
+
 export interface StateLike {
-	kind: Kind;
+	kind: PlanKind;
 	steamId: string;
 	sourceListId: string | null;
 	state: 'applied' | 'failed';
@@ -142,23 +166,29 @@ export interface PlanInput {
 	now: Date;
 	/** how long a failed add or remove waits before it is tried again */
 	retryAfterMs: number;
-	desired: { bans: DesiredBan[]; reserved: DesiredReserve[] };
-	/** the reserved list the server will start with: its config document, where the build has one */
-	observed: { reserved: string[] };
+	desired: { bans: DesiredBan[]; reserved: DesiredReserve[]; queue: DesiredTier[] };
+	observed: {
+		/** the reserved list the server will start with: its config document, where the build has one */
+		reserved: string[];
+		/** who has which tier of its join queue */
+		queue: ReadonlyMap<string, Tier>;
+	};
 	state: StateLike[];
 }
 
 export interface PlanAdd {
-	kind: Kind;
+	kind: PlanKind;
 	steamId: string;
 	listId: string;
 	reason: string;
-	/** see PRIORITY */
+	/** see PRIORITY; a tier goes in by its number, the best first */
 	priority: number;
+	/** for the join queue: the tier to give */
+	tier: Tier | null;
 }
 
 export interface PlanRef {
-	kind: Kind;
+	kind: PlanKind;
 	steamId: string;
 }
 
@@ -175,7 +205,7 @@ export interface SyncPlan {
 	local: PlanRef[];
 }
 
-const byKind = (rows: StateLike[], kind: Kind) =>
+const byKind = (rows: StateLike[], kind: PlanKind) =>
 	new Map(rows.filter((r) => r.kind === kind).map((r) => [r.steamId, r]));
 
 const withinBackoff = (s: StateLike | undefined, now: Date, retryAfterMs: number): boolean =>
@@ -194,17 +224,19 @@ export function planSync(i: PlanInput): SyncPlan {
 	};
 
 	const settle = (
-		kind: Kind,
+		kind: PlanKind,
 		desired: PlanAdd[],
-		observed: Set<string>,
-		state: Map<string, StateLike>
+		observed: { has(steamId: string): boolean },
+		state: Map<string, StateLike>,
+		/** whether what the server holds for a player is what is wanted */
+		right: (d: PlanAdd) => boolean = (d) => observed.has(d.steamId)
 	): PlanAdd[] => {
 		const wanted = new Map(desired.map((d) => [d.steamId, d]));
 		const toAdd: PlanAdd[] = [];
 		for (const d of desired) {
 			const s = state.get(d.steamId);
 			if (s) {
-				if (observed.has(d.steamId)) {
+				if (right(d)) {
 					if (s.state !== 'applied' || s.sourceListId !== d.listId) plan.confirms.push(d);
 				} else if (!withinBackoff(s, i.now, i.retryAfterMs)) toAdd.push(d);
 			} else if (observed.has(d.steamId)) plan.local.push({ kind, steamId: d.steamId });
@@ -232,10 +264,29 @@ export function planSync(i: PlanInput): SyncPlan {
 				steamId: d.steamId,
 				listId: d.listId,
 				reason: '',
-				priority: d.priority
+				priority: d.priority,
+				tier: null
 			})),
 			new Set(i.observed.reserved),
 			byKind(i.state, 'reserve')
+		)
+	);
+	// One the panel gave a tier is put right when the server has another for them; one who was given
+	// theirs outside the panel keeps it, as a local slot is kept.
+	plan.adds.push(
+		...settle(
+			'queue',
+			i.desired.queue.map((d) => ({
+				kind: 'queue' as const,
+				steamId: d.steamId,
+				listId: d.listId,
+				reason: '',
+				priority: d.tier,
+				tier: d.tier
+			})),
+			i.observed.queue,
+			byKind(i.state, 'queue'),
+			(d) => i.observed.queue.get(d.steamId) === d.tier
 		)
 	);
 	return plan;

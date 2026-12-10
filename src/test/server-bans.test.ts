@@ -220,6 +220,7 @@ describe.skipIf(!hasTestDb)("a server's own bans", () => {
 				failed: 1,
 				pending: false,
 				error: '',
+				note: '',
 				observed: { bans: [ORG_BANNED], reserved: [], configured: ['76561198000000081'] },
 				refusedBans: [{ steamId: ORG_BANNED, reason: 'org reason', listId: 'x' }]
 			})

@@ -462,6 +462,44 @@ describe.skipIf(!hasTestDb)('Bounty rule, live', () => {
 		expect(slot.expiresAt!.getTime()).toBeGreaterThan(Date.now() + 2 * 86400_000);
 	}, 30_000);
 
+	test('a rule that names a reserved-slot group puts the claimed slot in it', async () => {
+		const w = await seedWorld(env);
+		// one of the organisation's groups, switched on, as its route makes it
+		const groupId = newId();
+		await env.db.insert(lists).values({
+			id: groupId,
+			orgId: w.org.id,
+			kind: 'reserve',
+			name: 'Bounty hunters',
+			isDefault: false,
+			everyServer: true
+		});
+		const m = await memoryOf(w);
+		await look(m, A, B, C, D);
+		const id = await rule(w, { streak: 3, minPlayers: 2, slotDays: 3, scope: 'group', groupId });
+		await post(w.server.id, [ev(A, B), ev(A, C), ev(A, B), ev(C, A)]);
+		const rows = await rowsOf(id);
+		// said to the server as any reserved slot is: the group is not named to players
+		expect((rows[0].params as { message: string }).message).toBe(
+			'BOUNTY on p901: 3 kills without dying. Kill them for a reserved slot for 3 days.'
+		);
+		const reward = rows.find((r) => r.action === BOUNTY_REWARD)!;
+		expect(reward.params).toMatchObject({ steamId: C, scope: 'group', groupId, slotDays: 3 });
+		const [done] = await deliver(reward.id);
+		expect(done.state).toBe('delivered');
+		expect(done.outcome).toMatch(/^Reserved a slot for p903 until \d{4}-\d\d-\d\d\.$/);
+		// on that list and no other of the organisation's (C plays in the other tests' worlds too)
+		const held = await env.db
+			.select({ listId: listEntries.listId, reason: listEntries.reason })
+			.from(listEntries)
+			.innerJoin(lists, eq(lists.id, listEntries.listId))
+			.where(
+				and(eq(lists.orgId, w.org.id), eq(listEntries.steamId, C), isNull(listEntries.removedAt))
+			);
+		expect(held.map((h) => h.listId)).toEqual([groupId]);
+		expect(held[0].reason).toStartWith('Bounty on p901, ');
+	}, 30_000);
+
 	test('nobody is marked with too few on; one bounty at a time; any save of the rule calls it off', async () => {
 		const w = await seedWorld(env);
 		const m = await memoryOf(w);

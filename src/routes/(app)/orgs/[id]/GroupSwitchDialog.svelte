@@ -97,8 +97,9 @@
 				<input type="radio" class="mt-1" value="off" bind:group={choice} />
 				<span
 					><b>Off</b><span class="block text-[12.5px] text-mist-400"
-						>Its players lose the slot on its servers. Live servers keep it until their next
-						restart.</span
+						>{group.tier
+							? 'Its players lose their queue priority on its servers, at once.'
+							: 'Its players lose the slot on its servers. Live servers keep it until their next restart.'}</span
 					></span
 				>
 			</label>

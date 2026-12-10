@@ -111,7 +111,10 @@ export async function readJson<T = Record<string, unknown>>(req: Request): Promi
 	try {
 		const text = await req.text();
 		return (text ? JSON.parse(text) : {}) as T;
-	} catch {
+	} catch (err) {
+		// The web server stops reading a body past its limit (BODY_SIZE_LIMIT, 512 KB unless set).
+		if ((err as { status?: unknown } | null)?.status === 413)
+			throw new ApiError(413, 'That is more than the panel takes at once.', 'too_large');
 		throw new ApiError(400, 'Malformed JSON body.');
 	}
 }

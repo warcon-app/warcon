@@ -102,6 +102,8 @@ import {
 	type BountyPlayer,
 	type OpenBounty
 } from './bounty';
+import { slotTargetOf } from './slot-scope';
+import { rewardTier } from './slot-groups';
 import { isDemoServer } from './env';
 import { drainMockFeed } from './mockgame';
 import { ingestBatch } from './feed';
@@ -691,8 +693,8 @@ async function actOnBounty(
 				const hidden = vars.hiddenOf(e.bounty.steamId);
 				if (hidden) e.bounty.hiddenName = hidden;
 			}
-		const reward = rewardWords(cfg);
 		const slot = cfg.reward === 'slot';
+		const reward = rewardWords(cfg, slot ? await rewardTier(env, row.orgId, cfg) : null);
 		const until = slot ? dateOf(new Date(now + cfg.slotDays * 86400_000)) : '';
 		const own = (target: string, streak: number, map: string) => ({
 			target,
@@ -795,7 +797,7 @@ async function actOnBounty(
 						name: claimer,
 						reason: `Bounty on ${b.name}, ${serverName}`.slice(0, 200),
 						slotDays: cfg.slotDays,
-						scope: cfg.scope
+						...slotTargetOf(cfg, 'server')
 					},
 					target: c.steamId,
 					okMessage: `Reserved a slot for ${claimer}.`,

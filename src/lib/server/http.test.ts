@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { DrizzleQueryError } from 'drizzle-orm/errors';
-import { addressKey, ApiError, CLIENT_IP_HEADER, forLog, publicMessage } from './http';
+import { addressKey, ApiError, CLIENT_IP_HEADER, forLog, publicMessage, readJson } from './http';
 
 describe('publicMessage', () => {
 	test('passes our own errors through', () => {
@@ -19,6 +19,18 @@ describe('publicMessage', () => {
 			console.error = quiet;
 		}
 	});
+});
+
+test('a body past what the web server reads is told as too long, not as malformed', async () => {
+	const request = (text: () => Promise<string>) =>
+		({ headers: new Headers({ 'content-type': 'application/json' }), text }) as unknown as Request;
+	const refusal = (text: () => Promise<string>) => readJson(request(text)).catch((err) => err);
+	// how the Node adapter refuses one (an error with the status it stands for)
+	const long = await refusal(() => Promise.reject(Object.assign(new Error('x'), { status: 413 })));
+	expect([long.status, long.code]).toEqual([413, 'too_large']);
+	expect(long.message).not.toContain('Malformed');
+	expect(await refusal(async () => '{"a":')).toMatchObject({ status: 400 });
+	expect(await readJson<object>(request(async () => ''))).toEqual({});
 });
 
 test('the stored lockout key is a keyed hash of the address, never the address', () => {

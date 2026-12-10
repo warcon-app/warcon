@@ -9,6 +9,7 @@
 // ends) and the dry run (triggers.ts) run the same steps.
 import { ApiError, int, str } from './http';
 import { settingsFingerprint } from './fingerprint';
+import { slotScopeOf, validateSlotTarget, type SlotScope } from './slot-scope';
 import { MAX_CHAT } from '$lib/chat';
 
 /**
@@ -24,8 +25,11 @@ export const BOUNTY_CLAIM = 'bounty_claim';
 export const BOUNTY_LAPSE = 'bounty_lapse';
 
 export type BountyReward = 'slot' | 'none';
-/** Where a claimed slot goes: this server's own reserved list, or the organisation's. */
-export type BountyScope = 'server' | 'org';
+/**
+ * Where a claimed slot goes: this server's own reserved list, the organisation's, or one of the
+ * organisation's reserved-slot groups.
+ */
+export type BountyScope = SlotScope;
 
 export interface BountyConfig {
 	/** kills in a row without dying, in one match, that put a bounty on a player */
@@ -36,6 +40,8 @@ export interface BountyConfig {
 	/** how long the claimer's reserved slot lasts */
 	slotDays: number;
 	scope: BountyScope;
+	/** the reserved-slot group the slot goes in, when `scope` is 'group' */
+	groupId?: string;
 	/** broadcast when a bounty is set */
 	setMessage: string;
 	/** broadcast when it is claimed; '' for none */
@@ -49,20 +55,24 @@ export const BOUNTY_SET_MESSAGE =
 export const BOUNTY_SET_MESSAGE_PLAIN =
 	'BOUNTY on {name}: {streak} kills without dying. Who ends the run?';
 
-/** What a rule's reward needs of whoever saves it: a slot here, or on the organisation's list. */
-export const bountyScope = (c: unknown): BountyScope =>
-	c && typeof c === 'object' && (c as Record<string, unknown>).scope === 'org' ? 'org' : 'server';
+/**
+ * What a rule's reward needs of whoever saves it: a slot here, on the organisation's list, or in
+ * one of its groups.
+ */
+export const bountyScope = (c: unknown): BountyScope => slotScopeOf(c, 'server');
 export const bountyReward = (c: unknown): BountyReward =>
 	c && typeof c === 'object' && (c as Record<string, unknown>).reward === 'none' ? 'none' : 'slot';
 
 export function validateBounty(c: Record<string, unknown>): BountyConfig {
 	const reward = bountyReward(c);
+	// A rule that hands out nothing names no group: there is no list for it to be checked against.
+	const slot = reward === 'slot' ? validateSlotTarget(c, 'server') : null;
 	return {
 		streak: int(c.streak, 15, 3, 200),
 		minPlayers: int(c.minPlayers, 20, 0, 1000),
 		reward,
 		slotDays: int(c.slotDays, 1, 1, 365),
-		scope: bountyScope(c),
+		...(slot ?? { scope: bountyScope(c) === 'org' ? 'org' : 'server' }),
 		setMessage:
 			str(c.setMessage, MAX_CHAT) ||
 			(reward === 'slot' ? BOUNTY_SET_MESSAGE : BOUNTY_SET_MESSAGE_PLAIN),
@@ -73,9 +83,17 @@ export function validateBounty(c: Record<string, unknown>): BountyConfig {
 
 const days = (n: number) => `${n} day${n === 1 ? '' : 's'}`;
 
-/** The reward in words, for `{reward}` and the panel's own lines; '' for none. */
-export const rewardWords = (cfg: Pick<BountyConfig, 'reward' | 'slotDays'>): string =>
-	cfg.reward === 'slot' ? `a reserved slot for ${days(cfg.slotDays)}` : '';
+/**
+ * The reward in words, for `{reward}` and the panel's own lines; '' for none. `tier`: the tier of the
+ * join queue the rule's group gives in place of a slot, when it goes in one that does.
+ */
+export const rewardWords = (
+	cfg: Pick<BountyConfig, 'reward' | 'slotDays'>,
+	tier: number | null = null
+): string =>
+	cfg.reward === 'slot'
+		? `${tier === null ? 'a reserved slot' : 'queue priority'} for ${days(cfg.slotDays)}`
+		: '';
 
 /** One player of a kill as the rule reads them. */
 export interface BountyPlayer {

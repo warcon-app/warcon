@@ -14,11 +14,13 @@ import { actionParts } from '$lib/server/players';
 import {
 	apiKeys,
 	listEntries,
+	lists,
 	orgMembers,
 	orgRoles,
 	playerSessions,
 	serverBans,
 	serverGrants,
+	serverLists,
 	serverReserved,
 	triggers,
 	user
@@ -54,6 +56,14 @@ describe('what the admin actions table takes from a trail row', () => {
 			length: null
 		});
 		expect(actionParts('rcon.kick', { reason: 42 }).reason).toBe('');
+		// a group may give a tier of the join queue in place of a slot
+		const given = { kind: 'queue', reason: 'VIP', expiresAt: null, group: 'VIP' };
+		expect(actionParts('list.add', given)).toEqual({
+			reason: 'VIP',
+			text: '',
+			list: 'queue',
+			length: { until: null }
+		});
 		expect(actionParts('rcon.kick', null).reason).toBe('');
 		expect(actionParts('rcon.kick', { reason: 'r'.repeat(300) }).reason).toHaveLength(200);
 		expect(actionParts('rcon.whisper', { message: 'm'.repeat(300) }).text).toHaveLength(256);
@@ -537,10 +547,19 @@ describe.skipIf(!hasTestDb)('the player page', () => {
 			untilFull: true,
 			slotDays: 7,
 			scope: 'server' as const,
+			// the rule gives its slots on this server's own list, not in a reserved-slot group
+			group: null,
 			// the window's closed sessions and the one still open, on this server alone
 			seconds: 1200 + 300,
 			holdsSlot: { until: SLOT_UNTIL.toISOString() }
 		};
+		// a group that gives them a tier of the join queue, for good, holds no slot for them
+		const vip = `vip_${w.org.id}`;
+		await env.db
+			.insert(lists)
+			.values({ id: vip, orgId: w.org.id, kind: 'reserve', name: 'VIP', tier: 1 });
+		await env.db.insert(serverLists).values({ serverId: w.server.id, listId: vip });
+		await env.db.insert(listEntries).values({ id: vip, listId: vip, steamId: PLAYER });
 		for (const who of READERS) {
 			const seen = (await read(who)).seedReward;
 			// two has no rule, so its readers have nothing to see either way

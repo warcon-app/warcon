@@ -23,6 +23,7 @@ import {
 	MAX_REASON
 } from './trigger-rules';
 import type { MatchBroadcastConfig, RiskKickConfig } from './trigger-rules';
+import { ruleNeeds } from './triggers';
 import { MAX_CHAT } from '$lib/chat';
 
 describe('validateConfig', () => {
@@ -214,6 +215,34 @@ describe('validateConfig', () => {
 		expect(validateConfig('seed_reward', { minutes: 60, scope: 'everywhere' })).toMatchObject({
 			scope: 'org'
 		});
+	});
+	test('seed_reward in a reserved-slot group names the group, and nothing else carries one', () => {
+		const inGroup = validateConfig('seed_reward', {
+			minutes: 60,
+			scope: 'group',
+			groupId: ' 0b6f3c2e-5d8a-4c17-9e42-7a1d6b3f8c90 '
+		});
+		expect(inGroup).toMatchObject({
+			scope: 'group',
+			groupId: '0b6f3c2e-5d8a-4c17-9e42-7a1d6b3f8c90'
+		});
+		for (const groupId of [undefined, null, '', '  ', 7, { id: 'g' }, ['g']])
+			expect(() => validateConfig('seed_reward', { minutes: 60, scope: 'group', groupId })).toThrow(
+				'Choose the reserved-slot group'
+			);
+		// a slot here or across the organisation drops a group sent with it
+		for (const scope of ['server', 'org', 'Group', 'everywhere'])
+			expect(
+				validateConfig('seed_reward', { minutes: 60, scope, groupId: 'g' })
+			).not.toHaveProperty('groupId');
+		// what saving needs follows the same reading of the settings, stored or as sent
+		expect(ruleNeeds('seed_reward', inGroup)[0]).toBe('lists.reserve');
+		expect(ruleNeeds('seed_reward', { scope: 'group' })[0]).toBe('lists.reserve');
+		expect(ruleNeeds('seed_reward', { scope: 'server', groupId: 'g' })[0]).toBe('slots.manage');
+		expect(ruleNeeds('bounty', { scope: 'group', groupId: 'g' })[0]).toBe('lists.reserve');
+		expect(ruleNeeds('bounty', { reward: 'none', scope: 'group', groupId: 'g' })[0]).toBe(
+			'chat.send'
+		);
 	});
 });
 
