@@ -372,7 +372,9 @@ is said where it was.
   `POST /v1/reserved-slots/remove`, `PATCH /v1/config` when that is all there is, and the document
   otherwise. In Warcon a build that lists `/remove` counts as having no live route
   (`features.reservedSlots` false) and its slots go through the document, as on every live build
-  before it.
+  before it. **This build takes `DefaultReservedPlayerIds` from the document at once**, where older
+  ones waited for a restart: 69 slots of 69 written that way on 2026-12-10 were on the running list
+  at the next read, and none of those taken out was left on it.
 - **Queue tiers**: the setting `WDGameSession.QueuePlayerPriorities`, entries
   `(Tier=1,SteamId="76561198000000001")`, tiers 1 (first in) to 5, at most 10,000 players, applied at
   once; a player listed twice has the better tier, and reserved slots still come before every tier.

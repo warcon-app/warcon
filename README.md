@@ -888,8 +888,8 @@ the panel shows the split). On live builds
 the panel writes `DefaultReservedPlayerIds` in the config document (the reserved-slot routes that
 came with 0.3.3 are not used yet): every change a server needs goes in one revision-checked write, and if
 someone else saves the document meanwhile the panel reads it again and makes its changes to theirs.
-Those builds read the list at start, so a slot taken out stays until the server's next restart
-(the Reserved slots tab badges it _leaves at restart_); a slot given back before then is written
+Builds before 0.3.3 read the list at start, so on those a slot taken out stays until the server's next restart
+(the Reserved slots tab badges it _leaves at restart_), where 0.3.3 takes both at once; a slot given back before then is written
 back and stays. The panel plans against the document, not the running list, and counts a slot as
 applied once the document holds it. The rules that spare reserved slots (Kick on connect risk, Name
 filter, Name change watch, High ping kick) and the Seeding reward's check for a slot already held go
@@ -1985,9 +1985,9 @@ The reads answer:
 Not every build of the game serves every action; one it lacks answers with the code `no_route`.
 `experiences` with a `map` answers on every build: where the game has no list for each map (from
 0.3.3) it is the whole list, less the game modes named for other maps. `alternators` is empty on a
-build that lists none. `reservedAdd` and `reservedRemove` edit the config document, on every live
-build so far, which the running server takes up at its next restart (the answer says so, with
-`pendingRestart`). `POST /api/servers/:id/test` (_Config & settings_) is the panel's connection
+build that lists none. `reservedAdd` and `reservedRemove` edit the config document on every live
+build so far: the game takes the change up at once from 0.3.3, and at its next restart before that
+(the answer then says so, with `pendingRestart`). `POST /api/servers/:id/test` (_Config & settings_) is the panel's connection
 test: it reaches the server and answers its `status`, `capabilities` and join code (`serverId`).
 
 #### Bans and reserved slots
