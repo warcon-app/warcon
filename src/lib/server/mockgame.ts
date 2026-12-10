@@ -17,6 +17,7 @@ import {
 } from '../reserved-doc';
 import { S_STATE } from '../config-fields';
 import { WELCOME_KEYS, WELCOME_LINES_KEY, welcomeLinesFromText } from '../welcome-doc';
+import { scrambled } from './renamed';
 import { checkWelcome, refusedWelcome, WELCOME_LIMITS } from '../welcome-text';
 
 export const MOCK_PASSWORD = 'demo';
@@ -229,6 +230,8 @@ const liveBuild = () => /^(1|true|yes)$/i.test(process.env.MOCK_LIVE_BUILD || ''
 // Routes the game has taken away (0.3.3, 2026-12-10): served under MOCK_LIVE_BUILD alone, which
 // stands in for a build from before. The official console reads the whole list of experiences then.
 const RETIRED = new Set(['GET /v1/catalog/maps/{map}/experiences']);
+/** 0.3.3 sends some fields under scrambled names (renamed.ts); a build from before sends none so. */
+const asSent = (o: object) => (liveBuild() ? o : scrambled(o));
 // With MOCK_LIVE_ADDS=now as well, a slot added to the document is reserved at once while one taken
 // out stays until a restart: what a live server was seen doing once (2026-09-15). Unset, both wait.
 const liveAddsNow = () => liveBuild() && /^now$/i.test(process.env.MOCK_LIVE_ADDS || '');
@@ -1041,7 +1044,7 @@ function feedResult(s: State): void {
 export function drainMockFeed(key: string): Record<string, unknown> | null {
 	const s = states.get(key);
 	if (!s || !s.feed.length) return null;
-	const events = s.feed.splice(0);
+	const events = s.feed.splice(0).map(asSent);
 	return { serverId: `demo-${key}`, serverName: s.serverName, events };
 }
 
@@ -1145,14 +1148,14 @@ function parseBody(body?: string): any {
 }
 
 function entryOut(e: Entry, i: number, s: State) {
-	return {
+	return asSent({
 		map: e.map,
 		experiences: e.experiences,
 		lighting: e.lighting,
 		zoneAlternator: e.zoneAlternator || undefined,
 		denied: e.denied,
 		status: i === s.rotation.nowIndex ? 'now' : i === s.rotation.nextIndex ? 'next' : ''
-	};
+	});
 }
 
 /**
@@ -1318,11 +1321,9 @@ export function mockHandle(
 				: { scoreCap: s.scoreCap, matchSeconds: Math.floor((Date.now() - s.matchStart) / 1000) }),
 			// The live server reports MaxPlayers less the slots MaxReservedSlots holds back (98 for 100).
 			players: { current: s.players.length, max: publicSlots(s) },
-			factionScores: s.factions.map((f) => ({
-				name: f.name,
-				colorHex: f.colorHex,
-				score: Math.floor(f.score)
-			})),
+			factionScores: s.factions.map((f) =>
+				asSent({ name: f.name, colorHex: f.colorHex, score: Math.floor(f.score) })
+			),
 			rotation: {
 				nowIndex: s.rotation.nowIndex,
 				nextIndex: s.rotation.enabled ? s.rotation.nextIndex : null
@@ -1334,7 +1335,7 @@ export function mockHandle(
 		return ok({
 			players: liveBuild()
 				? s.players.map(({ hiddenName: _h, anonymous: _a, ...before }) => before)
-				: s.players
+				: s.players.map(asSent)
 		});
 	}
 	if (p[0] === 'players' && p[1]) {
@@ -1373,7 +1374,7 @@ export function mockHandle(
 		}
 	}
 	if (route === 'GET bans') {
-		return ok({ bans: s.bans });
+		return ok({ bans: s.bans.map(asSent) });
 	}
 	if (route === 'POST bans') {
 		if (!/^\d{17}$/.test(String(b.steamId || ''))) {

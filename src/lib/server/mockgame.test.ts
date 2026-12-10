@@ -4,6 +4,7 @@ import { describe, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { drainMockFeed, mockHandle, MOCK_PASSWORD } from './mockgame';
 import { parseBatch } from './feed-core';
+import { field } from './renamed';
 import { experiencesOn, isMod, takesLighting } from '../format';
 import { rotationFromText, rotationIntoText } from '../rotation-doc';
 import { S_STATE } from '../config-fields';
@@ -30,8 +31,13 @@ describe('the demo feed', () => {
 		expect(parsed.skipped).toBe(0);
 		expect(parsed.other + parsed.kills.length).toBe(events.length);
 		const leave = events.find((e) => e.type === 'player_left');
-		expect(leave?.playerSteamId).toBe(p.steamId);
-		expect(leave?.playerName).toBe(p.name);
+		// under the names 0.3.3 gives them
+		expect(leave?._aaaanjlbbgmjagieahpoe).toBe(p.steamId);
+		expect(leave?._aaaakjhjphiegpamaohgb).toBe(p.name);
+		expect(events.find((e) => e.type === 'match_ended')).toMatchObject({
+			_aaaaolclinegdefhiogij: expect.any(String),
+			_aaaandjgdakigcpjfodid: expect.any(Array)
+		});
 		expect(typeof leave?.players).toBe('number');
 		const states = events.filter((e) => e.type === 'match_state');
 		expect(states.map((e) => e.state)).toEqual([
@@ -158,8 +164,16 @@ describe('the demo game on Season 3', () => {
 			text
 		);
 		expect(put.status).toBe(200);
-		const live = json(key, 'GET', '/v1/rotation').entries as { map: string; denied: boolean }[];
-		expect(live.map((e) => e.denied)).toEqual([false, false, false, true, true, true, true]);
+		const live = json(key, 'GET', '/v1/rotation').entries as object[];
+		expect(live.map((e) => field(e, 'denied'))).toEqual([
+			false,
+			false,
+			false,
+			true,
+			true,
+			true,
+			true
+		]);
 	});
 
 	test('an entry added through the live route is denied the same way, and never travelled to', () => {
@@ -175,9 +189,9 @@ describe('the demo game on Season 3', () => {
 		const live = json(key, 'GET', '/v1/rotation').entries as {
 			map: string;
 			lighting: string;
-			denied: boolean;
 		}[];
-		expect(live.filter((e) => e.map === 'Russia').map((e) => [e.lighting, e.denied])).toEqual([
+		const sabatulo = live.filter((e) => e.map === 'Russia');
+		expect(sabatulo.map((e) => [e.lighting, field(e, 'denied')])).toEqual([
 			['DayEarlyFog', true],
 			['DayLateRain', false]
 		]);
@@ -309,6 +323,34 @@ describe('the demo game on 0.3.3', () => {
 	const ID = '76561198000000777';
 	const reserved = (key: string) =>
 		JSON.parse(call(key, 'GET', '/v1/reserved-slots').text).reservedSlots as string[];
+
+	test('sends the fields 0.3.3 renames under their new names; the build before it, under its own', () => {
+		const names = (path: string, rows: string) =>
+			Object.keys(JSON.parse(call(randomUUID(), 'GET', path).text)[rows][0]);
+		const renamed = [
+			['/v1/players', 'players', 'pingMs', '_aaaagfjdehlcehioijmaa'],
+			['/v1/status', 'factionScores', 'colorHex', '_aaaaimeaaldkoenigmkfe'],
+			['/v1/rotation', 'entries', 'denied', '_aaaahjfodjbhgoacomgnn'],
+			['/v1/bans', 'bans', 'bannedAtUtc', '_aaaalaikgjpgbfppcpnmn']
+		];
+		for (const [path, rows, own, scrambled] of renamed) {
+			const now = names(path, rows);
+			expect([path, now.includes(own), now.includes(scrambled)]).toEqual([path, false, true]);
+		}
+		process.env.MOCK_LIVE_BUILD = 'true';
+		try {
+			for (const [path, rows, own, scrambled] of renamed) {
+				const before = names(path, rows);
+				expect([path, before.includes(own), before.includes(scrambled)]).toEqual([
+					path,
+					true,
+					false
+				]);
+			}
+		} finally {
+			delete process.env.MOCK_LIVE_BUILD;
+		}
+	});
 
 	test('takes a list of reserved slots, and refuses the single steamId of before', () => {
 		const key = randomUUID();

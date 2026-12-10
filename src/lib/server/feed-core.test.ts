@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
 	isTeamKill,
-	killShape,
 	parseBatch,
 	parseEnd,
 	parseFeedBearer,
@@ -9,6 +8,7 @@ import {
 	parseState,
 	shortTags
 } from './feed-core';
+import { shapeOf } from './renamed';
 
 // As captured from build CL-501228 on 2026-09-16 (names and ids changed).
 const killed = {
@@ -193,7 +193,7 @@ const scrambled = {
 describe('a kill under the scrambled names of 0.3.3', () => {
 	test('reads as the same kill, the killer the killer and the victim the victim', () => {
 		expect(parseKill(scrambled)).toEqual(parseKill(killed));
-		expect(parseBatch(batch([scrambled, killed]))).toMatchObject({ skipped: 0, unread: null });
+		expect(parseBatch(batch([scrambled, killed]))).toMatchObject({ skipped: 0, unread: [] });
 	});
 
 	test('goes by the names, not by the order the fields come in', () => {
@@ -267,13 +267,17 @@ describe('a kill under the scrambled names of 0.3.3', () => {
 		expect(parseKill(unknown)).toBeNull();
 		const b = parseBatch(batch([unknown, { ...unknown, distance: 'far' }]));
 		expect(b).toMatchObject({ kills: [], skipped: 2 });
-		expect(b.unread).toBe(
-			'eventId text, type text, eventTime number, matchId text, mapName text, ' +
-				'_bbbbkbmbgldlnphkmpecg text, _bbbbiadgbafgpbbnioimn text, _bbbbngoabmnmbgfnlmogj 17 digits, ' +
-				'_bbbbkmcpaghopdhbaipfe text, _bbbbihpmchabnekkojopa text, _bbbbnnjnonkfkpaboncip 17 digits, ' +
-				'_bbbbnniikgomppmofgaap text, _bbbbnicbomeoabfjemlkn text, teamkill boolean, ' +
-				'_bbbbfpjmchpgonokionhp text, distance number, contextTags list'
-		);
+		expect(b.unread).toEqual([
+			{
+				what: 'kills',
+				shape:
+					'eventId text, type text, eventTime number, matchId text, mapName text, ' +
+					'_bbbbkbmbgldlnphkmpecg text, _bbbbiadgbafgpbbnioimn text, _bbbbngoabmnmbgfnlmogj 17 digits, ' +
+					'_bbbbkmcpaghopdhbaipfe text, _bbbbihpmchabnekkojopa text, _bbbbnnjnonkfkpaboncip 17 digits, ' +
+					'_bbbbnniikgomppmofgaap text, _bbbbnicbomeoabfjemlkn text, teamkill boolean, ' +
+					'_bbbbfpjmchpgonokionhp text, distance number, contextTags list'
+			}
+		]);
 	});
 
 	// A field left out means something: no killer is a death of the world's doing, no cause counts as
@@ -286,7 +290,7 @@ describe('a kill under the scrambled names of 0.3.3', () => {
 		expect(parseKill(renamed('_aaaangoabmnmbgfnlmogj'))).toBeNull(); // the killer's id
 		expect(parseKill(renamed('_aaaafpjmchpgonokionhp'))).toBeNull(); // the cause
 		expect(parseKill(renamed('_aaaannjnonkfkpaboncip'))).toBeNull(); // the victim's id
-		expect(parseBatch(batch([renamed('_aaaangoabmnmbgfnlmogj')])).unread).toContain(
+		expect(parseBatch(batch([renamed('_aaaangoabmnmbgfnlmogj')])).unread[0].shape).toContain(
 			'_aaaazzzzzzzz 17 digits'
 		);
 		// one more field than is known takes nothing from a kill that is all there
@@ -309,7 +313,7 @@ describe('a kill under the scrambled names of 0.3.3', () => {
 				null
 			])
 		);
-		expect(b).toMatchObject({ other: 1, skipped: 4, unread: null });
+		expect(b).toMatchObject({ other: 1, skipped: 4, unread: [] });
 	});
 
 	test('what is told is bounded and plain, whatever is posted', () => {
@@ -320,7 +324,7 @@ describe('a kill under the scrambled names of 0.3.3', () => {
 			'a\nb": {evil}': { deep: 'Alpha' },
 			...Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`k${i}`, null]))
 		};
-		const told = killShape(odd);
+		const told = shapeOf(odd);
 		expect(told.length).toBeLessThan(2500);
 		expect(told).toMatch(/^[A-Za-z0-9_?, ]+$/);
 		expect(told).not.toContain('76561198000000001');
@@ -447,6 +451,52 @@ describe('parseEnd', () => {
 				{ name: 'Valkyra', score: 0 }
 			]
 		});
+	});
+
+	// 0.3.3 (CL-548173): thirteen of nineteen live servers sent all three under scrambled names on
+	// 2026-12-10, the other six the scores under their own and no winner by that name.
+	test('the same result under the names 0.3.3 gives it, all of them or some', () => {
+		const { winningFaction, factionScores, ...rest } = ended;
+		const all = {
+			...rest,
+			_aaaaolclinegdefhiogij: winningFaction,
+			_aaaanjclhemfabncohfpl: false,
+			_aaaandjgdakigcpjfodid: factionScores
+		};
+		expect(parseEnd(all)).toEqual(parseEnd(ended));
+		expect(parseEnd({ ...rest, factionScores, _aaaaolclinegdefhiogij: 'Lonestar' })).toEqual(
+			parseEnd(ended)
+		);
+		expect(parseBatch(batch([all]))).toMatchObject({ other: 1, skipped: 0, unread: [] });
+	});
+
+	test('a result that cannot be read is skipped, and told by its fields alone', () => {
+		const { winningFaction, factionScores, ...rest } = ended;
+		const b = parseBatch(
+			batch([{ ...rest, _bbbbwinner: winningFaction, _bbbbscores: factionScores }])
+		);
+		expect(b).toMatchObject({ ends: [], skipped: 1 });
+		expect(b.unread).toEqual([
+			{
+				what: 'match results',
+				shape:
+					'eventId text, type text, eventTime number, matchId text, mapName text, players number, ' +
+					'_bbbbwinner text, _bbbbscores list'
+			}
+		]);
+		// beside a kill that cannot be read either, both are told, each once
+		const kill = { type: 'killed', _bbbbvictim: '76561198000000002' };
+		const told = parseBatch(batch([kill, kill, { ...rest, _bbbbscores: [] }, kill])).unread;
+		expect(told.map((u) => u.what)).toEqual(['kills', 'match results']);
+	});
+
+	test('a result read without its winner is kept, and told when a name in it is not known', () => {
+		const { winningFaction, ...rest } = ended;
+		const b = parseBatch(batch([{ ...rest, _bbbbwinner: winningFaction }]));
+		expect(b.ends).toMatchObject([{ winningFaction: '', winner: null }]);
+		expect(b).toMatchObject({ other: 1, skipped: 0, unread: [{ what: 'match results' }] });
+		// one that just has none, as a tie may, is nothing to tell
+		expect(parseBatch(batch([{ ...rest, winningFaction: '' }, rest])).unread).toEqual([]);
 	});
 
 	test('a winner who is not on the scoreboard is no winner, and what was sent is kept', () => {

@@ -5,6 +5,7 @@ import type { Capability } from '../capabilities';
 import { ApiError, int, str } from './http';
 import { gamePath } from './hostpolicy';
 import { classifyGameError, etagOf, GameError, parseJson, WardogsClient } from './rcon';
+import { field, named, noteStrange } from './renamed';
 import { giveRate, takeRate } from './ratelimit';
 import { steamIdRefusal } from './steam';
 import { reservedFromText, reservedIntoText } from '../reserved-doc';
@@ -101,6 +102,7 @@ const sameSelection = (entry: any, sel: any) => {
 async function getRotation(client: WardogsClient) {
 	const r = await client.json('GET', '/v1/rotation');
 	const entries = (r.entries || []) as any[];
+	noteStrange(client.serverId, 'rotation', r, entries);
 	return {
 		enabled: !!r.enabled,
 		mode: String(r.mode || 'ordered').toLowerCase(),
@@ -111,7 +113,7 @@ async function getRotation(client: WardogsClient) {
 			experiences: e.experiences || [],
 			lighting: e.lighting || '',
 			zoneAlternator: e.zoneAlternator || '',
-			denied: !!e.denied,
+			denied: !!field(e, 'denied'),
 			status: e.status || ''
 		}))
 	};
@@ -120,6 +122,7 @@ async function getRotation(client: WardogsClient) {
 async function getStatus(client: WardogsClient, raw = false) {
 	const s = await client.json('GET', '/v1/status');
 	const rot = s.rotation || {};
+	noteStrange(client.serverId, 'status', s, s.factionScores);
 	const idx = (v: unknown) => (v === null || v === undefined ? -1 : Number(v));
 	return {
 		serverName: s.serverName || '',
@@ -135,7 +138,7 @@ async function getStatus(client: WardogsClient, raw = false) {
 		playerCount: s.players?.current ?? 0,
 		maxPlayers: s.players?.max ?? 0,
 		// The game's own words, bound for style attributes and numeric reads: only safe shapes.
-		scores: saneScores(s.factionScores),
+		scores: saneScores(named(s.factionScores, 'colorHex')),
 		rotationNow: idx(rot.nowIndex),
 		rotationNext: idx(rot.nextIndex),
 		// Only for the connection test: fields the normaliser does not know (a build may add some).
@@ -557,10 +560,13 @@ export const ACTIONS: Record<string, ActionDef> = {
 			// for everyone on the next poll.
 			if (!Array.isArray(d?.players))
 				throw new GameError(502, 'The server did not return a player list.', 'bad_response', d);
+			noteStrange(c.serverId, 'players', d, d.players);
 			return {
 				players: d.players.map((p: any) => {
 					// Season 3: the name the others see, kept only for a player in anonymous mode
 					const hiddenName = hiddenNameOf(p);
+					// A number or nothing: the High ping kick rule goes by it.
+					const ping = field(p, 'pingMs') ?? p.ping;
 					return {
 						name: p.name,
 						steamId: p.steamId,
@@ -568,7 +574,7 @@ export const ACTIONS: Record<string, ActionDef> = {
 						kills: p.kills ?? 0,
 						deaths: p.deaths ?? 0,
 						cash: p.cash ?? 0,
-						ping: p.pingMs ?? p.ping ?? null,
+						ping: Number.isFinite(ping) ? ping : null,
 						...(hiddenName ? { hiddenName } : {})
 					};
 				})
@@ -653,15 +659,23 @@ export const ACTIONS: Record<string, ActionDef> = {
 	bans: {
 		cap: 'server.view',
 		mutating: false,
-		run: async (c) => ({
-			bans: ((await c.json('GET', '/v1/bans')).bans || []).map((b: any) => ({
-				steamId: b.steamId,
-				// Entries loaded from +DefaultBannedPlayerIds carry year 0001 and bannedBy "config".
-				bannedAtUtc: /^0001-/.test(b.bannedAtUtc || '') ? '' : b.bannedAtUtc || '',
-				bannedBy: b.bannedBy || '',
-				reason: b.reason || ''
-			}))
-		})
+		run: async (c) => {
+			const d = await c.json('GET', '/v1/bans');
+			const bans = d.bans || [];
+			noteStrange(c.serverId, 'bans', d, bans);
+			return {
+				bans: bans.map((b: any) => {
+					const at = String(field(b, 'bannedAtUtc') ?? '');
+					return {
+						steamId: b.steamId,
+						// Entries loaded from +DefaultBannedPlayerIds carry year 0001 and bannedBy "config".
+						bannedAtUtc: /^0001-/.test(at) ? '' : at,
+						bannedBy: b.bannedBy || '',
+						reason: b.reason || ''
+					};
+				})
+			};
+		}
 	},
 	// `document: 1` also reads DefaultReservedPlayerIds from the config document (null when the
 	// build has none), so the slots page can show which ids the running server has not caught up

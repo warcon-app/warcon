@@ -4,6 +4,7 @@
 // (the open match, both factions) and writes.
 import { mapId } from '$lib/format';
 import { storableText } from './db/storable';
+import { field, hasStrangeName, shapeOf, type RenamedField, type RenamedIn } from './renamed';
 
 export const FEED_TOKEN_PREFIX = 'wkf_';
 const FEED_TOKEN_RE = /^wkf_[A-Za-z0-9_-]{43}$/;
@@ -95,8 +96,8 @@ export interface ParsedBatch {
 	other: number;
 	/** events missing what Warcon reads from them, and events of a type Warcon does not know */
 	skipped: number;
-	/** the first kill that could not be read, by its fields alone (killShape); null when all were */
-	unread: string | null;
+	/** what could not be read, the first kill and the first result, by its fields alone (shapeOf) */
+	unread: { what: RenamedIn; shape: string }[];
 }
 
 const STEAM_RE = /^\d{17}$/;
@@ -129,68 +130,13 @@ export function shortTags(raw: unknown): string[] {
 	return out;
 }
 
-/**
- * The names build CL-548173 (0.3.3, 2026-12-10) gives a kill's own fields: scrambled, and the same in
- * every kill on every server. The fields each event has, `distance`, `contextTags` and the new
- * `teamkill` read as they always did. Which is which was settled that day on four full servers, 42
- * kills against the scoreboards: the players in the first SteamID field gained the kills, those in
- * the second the deaths, and each side's name was its player's every time.
- *
- * They are looked up by name, never by place or by what a value looks like: one killer and one
- * victim of the 42 went by a name of seventeen digits, and a kill laid on the wrong player gets
- * them kicked. A build that scrambles them otherwise is skipped until its names are added here
- * (killShape tells them); one that sends the real names again is read by those.
- */
-const SCRAMBLED: Record<string, string> = {
-	killerName: '_aaaakbmbgldlnphkmpecg',
-	killerId: '_aaaaiadgbafgpbbnioimn',
-	killerSteamId: '_aaaangoabmnmbgfnlmogj',
-	victimName: '_aaaakmcpaghopdhbaipfe',
-	victimId: '_aaaaihpmchabnekkojopa',
-	victimSteamId: '_aaaannjnonkfkpaboncip',
-	killerFaction: '_aaaanniikgomppmofgaap',
-	victimFaction: '_aaaanicbomeoabfjemlkn',
-	cause: '_aaaafpjmchpgonokionhp'
-};
-const KNOWN_SCRAMBLED = new Set(Object.values(SCRAMBLED));
-/** Whether a kill has a field under a scrambled name that is not one of those. */
-const hasStrangeName = (o: object): boolean =>
-	Object.keys(o).some((k) => k.startsWith('_') && !KNOWN_SCRAMBLED.has(k));
-
-/**
- * A kill that could not be read, as its fields' names in the order they came, each with the kind of
- * its value: what it takes to see that a game update has renamed them. Never a value, since those
- * are players' names and ids.
- */
-export function killShape(e: object): string {
-	const kind = (v: unknown) =>
-		typeof v === 'string'
-			? STEAM_RE.test(v)
-				? '17 digits'
-				: v
-					? 'text'
-					: 'empty'
-			: v === null
-				? 'null'
-				: Array.isArray(v)
-					? 'list'
-					: typeof v;
-	return Object.entries(e)
-		.slice(0, 40)
-		.map(([k, v]) => {
-			// a name, not a place to put an id: the sender writes these
-			const name = k.replace(/\d{6,}/g, '?').replace(/[^A-Za-z0-9_]/g, '?');
-			return `${name.slice(0, 40)} ${kind(v)}`;
-		})
-		.join(', ');
-}
-
 /** One `killed` event as a row's worth of fields, or null when it lacks what a row needs. */
 export function parseKill(e: unknown): ParsedKill | null {
 	if (!e || typeof e !== 'object') return null;
 	const o = e as Record<string, unknown>;
 	if (o.type !== 'killed') return null;
-	const own = (name: string) => o[name] ?? o[SCRAMBLED[name]];
+	// 0.3.3 scrambles the names of a kill's own fields; those each event has read as they always did
+	const own = (name: RenamedField) => field(o, name);
 	const eventId = str(o.eventId, 64);
 	const victimSteamId = steamIdOf(own('victimSteamId'));
 	const eventTime = num(o.eventTime);
@@ -252,9 +198,10 @@ export function parseEnd(e: unknown, seq = 0): ParsedEnd | null {
 	const o = e as Record<string, unknown>;
 	if (o.type !== 'match_ended') return null;
 	const eventId = str(o.eventId, 64);
-	if (!eventId || !Array.isArray(o.factionScores)) return null;
+	const sent = field(o, 'factionScores');
+	if (!eventId || !Array.isArray(sent)) return null;
 	const scores: FinalScore[] = [];
-	for (const f of o.factionScores as unknown[]) {
+	for (const f of sent as unknown[]) {
 		if (!f || typeof f !== 'object') return null;
 		const name = str((f as { faction?: unknown }).faction, 64);
 		const score = num((f as { score?: unknown }).score);
@@ -263,7 +210,7 @@ export function parseEnd(e: unknown, seq = 0): ParsedEnd | null {
 	}
 	if (!scores.length || scores.length > MAX_FACTIONS) return null;
 	scores.sort((a, b) => b.score - a.score);
-	const winningFaction = str(o.winningFaction, 64);
+	const winningFaction = str(field(o, 'winningFaction'), 64);
 	const players = num(o.players);
 	return {
 		eventId,
@@ -288,7 +235,10 @@ export function parseBatch(body: unknown): ParsedBatch {
 	const ends: ParsedEnd[] = [];
 	let other = 0;
 	let skipped = 0;
-	let unread: string | null = null;
+	const unread: ParsedBatch['unread'] = [];
+	const unreadable = (what: RenamedIn, e: unknown) => {
+		if (!unread.some((u) => u.what === what)) unread.push({ what, shape: shapeOf(e as object) });
+	};
 	for (const [seq, e] of (o.events as unknown[]).entries()) {
 		const type = typeOf(e);
 		if (type === 'killed') {
@@ -296,7 +246,7 @@ export function parseBatch(body: unknown): ParsedBatch {
 			if (k) kills.push(k);
 			else {
 				skipped++;
-				unread ??= killShape(e as object);
+				unreadable('kills', e);
 			}
 			continue;
 		}
@@ -304,6 +254,9 @@ export function parseBatch(body: unknown): ParsedBatch {
 		const end = type === 'match_ended' ? parseEnd(e, seq) : null;
 		if (state) states.push(state);
 		if (end) ends.push(end);
+		// a result is also told when it is read without its winner and has a name not known
+		if (type === 'match_ended' && (!end || (!end.winningFaction && hasStrangeName(e as object))))
+			unreadable('match results', e);
 		if (state || end || PRESENCE_EVENTS.has(type)) other++;
 		else skipped++;
 	}
