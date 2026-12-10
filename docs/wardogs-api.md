@@ -1,7 +1,7 @@
 # WARDOGS dedicated-server RCON API (WDRCON)
 
 Reverse-engineered on 2026-09-08 from the official web console at `http://rcon.wardogs.com`, re-checked
-against the 2026-09-10, 2026-09-14 and 2026-11-12 (Season 3) redeploys of the site
+against the 2026-09-10, 2026-09-14, 2026-11-12 (Season 3) and 2026-12-10 (0.3.3) redeploys of the site
 (`js/api.js`, `js/mock-server.js`, `js/config-editor.js`, `ServerSettings.ini`) and against live builds
 CL-501228 on 2026-09-14 and CL-507060 (update 0.1.2) on 2026-09-30. The console is a
 static, plain-HTTP-only site that talks to the game server **directly from the browser**, which is
@@ -52,12 +52,12 @@ Warcon, and Warcon's own process talks plain HTTP to the listener.
 | POST | `/v1/bans` | `{ steamId, reason? }` | `{ message }` | Persists to `+DefaultBannedPlayerIds`. |
 | DELETE | `/v1/bans/{steamId}` | | `{ message }` | Unknown id: `404 { code:"ban_not_found", message:"Error: SteamId … is not currently banned." }`. |
 | GET | `/v1/reserved-slots` | | `{ reservedSlots:[steamId], count }` | Permanent only on real servers (the console carries a `reservedExpiry` flag and `expiresAtUtc`, but only its mock sets them). The list has no length limit: anyone on it skips the join queue; `MaxReservedSlots` only says how many player slots are held back for them. |
-| POST | `/v1/reserved-slots` | `{ steamId }` | `{ message }` | **Not served by live builds CL-499480 / CL-501228.** Both the console (since 2026-09-14) and Warcon then edit `DefaultReservedPlayerIds` in the config document instead: `GET /v1/config`, add the id, `PUT /v1/config` with `If-Match` (`src/lib/reserved-doc.ts`, `reservedViaConfig` in `actions.ts`); Warcon keeps the live-route error codes (`already_reserved`, `reserved_not_found`) so the org list sync behaves the same either way. The console's mock refused adds beyond `MaxReservedSlots` with a `reserved_full` 409; no real server does, and Warcon no longer imitates it. **The running server does not re-read the array until it restarts** (seen 2026-09-15 on a CL-501228 host: withdrawn from the document, still returned by `GET /v1/reserved-slots` five minutes later, and the 24-hour self-restart is when it clears). Warcon re-reads the live list after every document edit and reports `pendingRestart`; the slots page badges such ids "leaves at restart" / "arrives at restart" and offers no second Withdraw. `MOCK_LIVE_BUILD` reproduces it. |
+| POST | `/v1/reserved-slots` | `{ steamId }`; from 0.3.3 `{ playerIds:[…] }` | `{ message }` | **Not served by live builds CL-499480 / CL-501228**, and back in 0.3.3 with another body ([below](#patch-033-the-consoles-redeploy-of-2026-12-10)). Both the console (since 2026-09-14) and Warcon then edit `DefaultReservedPlayerIds` in the config document instead: `GET /v1/config`, add the id, `PUT /v1/config` with `If-Match` (`src/lib/reserved-doc.ts`, `reservedViaConfig` in `actions.ts`); Warcon keeps the live-route error codes (`already_reserved`, `reserved_not_found`) so the org list sync behaves the same either way. The console's mock refused adds beyond `MaxReservedSlots` with a `reserved_full` 409; no real server does, and Warcon no longer imitates it. **The running server does not re-read the array until it restarts** (seen 2026-09-15 on a CL-501228 host: withdrawn from the document, still returned by `GET /v1/reserved-slots` five minutes later, and the 24-hour self-restart is when it clears). Warcon re-reads the live list after every document edit and reports `pendingRestart`; the slots page badges such ids "leaves at restart" / "arrives at restart" and offers no second Withdraw. `MOCK_LIVE_BUILD` reproduces it. |
 | DELETE | `/v1/reserved-slots/{steamId}` | | `{ message }` | **Not served by live builds**; same document fallback. |
 | GET | `/v1/catalog/maps` | | `{ maps:[{id, displayName}] }` | Map ids: `Kavkazi` (Bakurani), `Europe` (Ozeti), `NorthAmerica` (Zestafona) and, from Season 3, `Russia` (Sabatulo). |
 | GET | `/v1/catalog/lightings` | | `{ lightings:[{id, displayName}] }` | `DayStartClear`, `DayEarlyClear`, `DayEarlyFog`, `DayClear`, `DayLateClear`, `DayLateGray`, `DayLateGrayFog`, `DayEndClear`; Season 2 (CL-516586) adds the rain preset `DayLateRain` (the official console's demo data and map art have it since 2026-10-15). Warcon's pickers list whatever the server sends, less what the map picked does not take: the list is one for every map, though Sabatulo takes four of them (Season 3, below). |
 | GET | `/v1/catalog/experiences` | | `{ experiences:[{id, displayName}] }` | Game modes (`*_KOTH_01`; Season 3's `Moscow_KOTH_01` is Sabatulo's) and modifiers (`KOTH_InfantryOnly`, `KOTH_Hardcore`, Season 3's `KOTH_LimitedGear`). Nothing in the answer says which an id is: a game mode is named for its place, a modifier for the mode it changes (`isMod` in `src/lib/format.ts`). |
-| GET | `/v1/catalog/maps/{map}/experiences` | | `{ map, experiences:[id], count }` | |
+| ~~GET~~ | ~~`/v1/catalog/maps/{map}/experiences`~~ | | `{ map, experiences:[id], count }` | **Removed in 0.3.3**: `404 not_found "No such endpoint."`. See [0.3.3](#patch-033-the-consoles-redeploy-of-2026-12-10). |
 | GET | `/v1/catalog/maps/{map}/alternators` | | `{ map, alternators:[{index, tag, displayName}], count }` | Control-zone alternators, e.g. `ZoneAlternator.Bakurani.Default.Circle`; `index`/`map`/`count` appeared in CL-501228. |
 | POST | `/v1/match/map` | `{ map, experiences?, lighting?, zoneAlternator? }` | `{ message }` | Travels when the match-end screen finishes. |
 | POST | `/v1/match/end` | | `{ message }` | Advances rotation (or reloads current map when rotation off). |
@@ -326,6 +326,71 @@ routes:
   `[/Script/BHAFKDetection.BHAFKDetectionSettings]` holds `DefaultAFKTimeOutSeconds`, the idle time
   before the game kicks a player, read when a match starts. A quoted value now escapes `"` and `\`
   with a backslash, which is how a welcome line carries its own quotes.
+
+### Patch 0.3.3 (the console's redeploy of 2026-12-10)
+
+The servers went down for the patch at 10:00 to 12:00 UTC; the official console was redeployed at
+12:20:55 UTC (build stamp `9ea2fc0`) with a **Docs** view and, under `reference/pages/` and
+`reference/explanations/`, the WARDOGS team's own words on signing in, errors, the config file and
+changing settings. What follows is read from those and from the console's client; what live servers
+were seen to do, on build **`++Wardogs+Live-CL-548173`** (74 hosted servers by 13:35 UTC that day),
+is said where it was.
+
+- **No list of game modes per map.** `GET /v1/catalog/maps/{map}/experiences` answers `404
+  not_found "No such endpoint."` (seen live). The console then takes the whole list, keeps every modifier and
+  every game mode not named for another map (Kavkazi `Bakurani_`, Europe `Madrid_`, NorthAmerica
+  `Detroit_`, Russia `Moscow_`), and falls back to the whole list when that leaves no game mode. It
+  also takes a 404 from `/v1/catalog/maps/{map}/alternators` as no control zones. Warcon does the same
+  in its `experiences` and `alternators` actions (`experiencesOn` in `src/lib/format.ts`), the map's
+  own modes first.
+- **`GET /v1/capabilities` describes the server**, beside `routes`: `settings[]` (every setting of
+  the config file: `id` such as `WDGameSession.ServerName`, `section`, `key`, `displayName`,
+  `description`, `menu`, `type` `bool`, `int`, `float`, `string`, `enum` or `list`, `array`,
+  **`value`, the value it has now**, `masked`, `takesEffect`, `clampMin`, `clampMax`, `maxLength`,
+  `maximumEntries`, `choices`, `columns`, `editableInRcon`, `fileOnly`, `lockedBy`), `endpoints[]`
+  (`method`, `path`, `description`, `requiresAuth`, `example`), `actions[]`, `tabs[]`, `panels[]`,
+  `errors[]` (`status`, `code`, `description`) and `actionReply`; `config.edit` says the document takes
+  edits, and `auth` gains `maxAttemptsPerMinute` and `cooldownSeconds`. **The settings list is the
+  config document by another name**, so Warcon passes on the build, `auth`, `limits`, `config` and the
+  routes by name and nothing else (`capabilityFacts` in `src/lib/server/actions.ts`), and its `raw`
+  action refuses the route as it does `/v1/config`.
+- **`PATCH /v1/config`** changes single settings: `{"edits":[{"setting":"WDGameSession.
+  DefaultReservedPlayerIds","add":["…"]}]}`, each edit one of `add`, `remove` (lists only) or `set`,
+  with an optional `If-Match`. It answers as PUT does plus `edits[]`, one per edit with `added` and
+  `alreadyListed`, `removed` and `notListed`, or `set: true`. Refusals: 400 `setting_not_editable`,
+  `not_an_array`, `bad_body`; `setting_managed_by_actions` (bans); 412 `revision_mismatch`; 413
+  `request_too_large`. Warcon does not use it yet.
+- **`PUT /v1/config` refuses the whole save** with 422 `validation_failed` when any value in the
+  document is outside its limit, `errors` naming each section and key; keys RCON may not change are
+  kept from the file and reported in `keptFromFile` (`notAnRconSetting`, `notEditableInRcon`,
+  `fileOnly`, `launchSwitch`). Without `-StandaloneConfig` it answers 501 `config_not_writable`.
+- **Reserved slots have routes again, with another body**: `POST /v1/reserved-slots` and
+  `POST /v1/reserved-slots/remove` take `{"playerIds":["…"]}` and answer in plain text;
+  `DELETE /v1/reserved-slots/{steamId}` removes one. A live server answers the old `{ steamId }`
+  with 400 `missing_input`, "Error: playerIds is required."; its answer to a list has not been seen.
+  The console uses them when `routes` lists
+  `POST /v1/reserved-slots/remove`, `PATCH /v1/config` when that is all there is, and the document
+  otherwise. In Warcon a build that lists `/remove` counts as having no live route
+  (`features.reservedSlots` false) and its slots go through the document, as on every live build
+  before it.
+- **Queue tiers**: the setting `WDGameSession.QueuePlayerPriorities`, entries
+  `(Tier=1,SteamId="76561198000000001")`, tiers 1 (first in) to 5, at most 10,000 players, applied at
+  once; a player listed twice has the better tier, and reserved slots still come before every tier.
+  Routes `POST /v1/queue-tiers`, `POST /v1/queue-tiers/remove`, `DELETE /v1/queue-tiers/{steamId}` and
+  `DELETE /v1/queue-tiers` (all of them). A full list is some 600 KB, far past the 64 KB a request may
+  be, so a document that carries a long one can no longer be written whole. Warcon has nothing for
+  tiers yet.
+- **Sign-in lockout**: failed sign-ins are counted per source address, and over
+  `auth.maxAttemptsPerMinute` every route but `/v1/health` answers 429 `auth_locked_out` for
+  `auth.cooldownSeconds`, the right password included.
+- **The rotation starts anywhere**: the patch notes say map rotation "is now randomized on every
+  server", so that servers no longer all come up on the same map. Whether that is the entry a server
+  starts on or the order too has not been seen.
+- The reference `ServerSettings.ini` has a section new to these notes,
+  `[/Script/HighPingKickRuntime.WDHighPingKickSettings]`: `MaxAveragePingMilliseconds` (0: off),
+  checked about two minutes after every join, and `bSoftBanKickedPlayers`, which refuses a kicked
+  player until the map changes.
+- The event feed's keys, its report (`GET /v1/feed`), the chat and its terms read as they did.
 
 ## ServerSettings.ini keys the server honours
 

@@ -419,7 +419,9 @@ backup of those lines. Raw RCON does not serve `/v1/config`;
 the `config`, `configValidate` and `configApply` actions are the way to the document. Nor does it
 serve `/v1/audit`: the `serverLog` action does, with the peers' addresses blank for everyone but
 the site owner, API keys included. Nor `/v1/chat` and its terms: the server's Chat tab is the way
-to those, for those who hold _Read chat_.
+to those, for those who hold _Read chat_. Nor `/v1/capabilities`, where builds from 0.3.3 list every
+setting of the config document with its value: the `capabilities` action and the connection test say
+what the build is and which routes it serves, and leave the settings out.
 
 Beyond server roles, an **org owner** adds, edits and removes the org's servers, manages members,
 roles, per-server grants and invite links and Discord webhooks, writes the
@@ -882,9 +884,9 @@ says on how many servers the change landed, and which are unreachable and will b
 every poll, where the poller re-applies anything missing. A reserved slot is a queue skip:
 the game takes the list at any length, and `MaxReservedSlots` only sets how many player slots
 are held back for the people on it (a 100-slot server with 2 held back reports 98 to the public;
-the panel shows the split). Live builds have no reserved-slot routes,
-so on those the panel writes `DefaultReservedPlayerIds` in the config document instead, as the
-official console does: every change a server needs goes in one revision-checked write, and if
+the panel shows the split). On live builds
+the panel writes `DefaultReservedPlayerIds` in the config document (the reserved-slot routes that
+came with 0.3.3 are not used yet): every change a server needs goes in one revision-checked write, and if
 someone else saves the document meanwhile the panel reads it again and makes its changes to theirs.
 Those builds read the list at start, so a slot taken out stays until the server's next restart
 (the Reserved slots tab badges it _leaves at restart_); a slot given back before then is written
@@ -1971,11 +1973,13 @@ The reads answer:
   `{"alternators": [{"tag", "display"}]}`, the tags `zoneAlternator` takes.
 - `capabilities`: the routes the server's build serves, and `features`, which of the optional
   actions it has (`changeTeam`, `reservedSlots`, `rotationEdit`, `rotationSave`, `liveSettings`,
-  `serverId`, `configDocument`).
+  `serverId`, `configDocument`, `feed`).
 
-Not every build of the game serves every action; one it lacks answers with the code `no_route`. On
-a build without the reserved-slot routes, `reservedAdd` and `reservedRemove` edit the config
-document instead, which the running server takes up at its next restart (the answer says so, with
+Not every build of the game serves every action; one it lacks answers with the code `no_route`.
+`experiences` with a `map` answers on every build: where the game has no list for each map (from
+0.3.3) it is the whole list, less the game modes named for other maps. `alternators` is empty on a
+build that lists none. `reservedAdd` and `reservedRemove` edit the config document, on every live
+build so far, which the running server takes up at its next restart (the answer says so, with
 `pendingRestart`). `POST /api/servers/:id/test` (_Config & settings_) is the panel's connection
 test: it reaches the server and answers its `status`, `capabilities` and join code (`serverId`).
 
