@@ -11,8 +11,6 @@ export const QUEUE_KEY = 'QueuePlayerPriorities';
 /** The tiers there are, the first let in first. */
 export const TIERS = [1, 2, 3, 4, 5] as const;
 export type Tier = (typeof TIERS)[number];
-/** The most players the game takes on one server's list. */
-export const MAX_QUEUE = 10_000;
 
 export const isTier = (v: unknown): v is Tier => (TIERS as readonly unknown[]).includes(v);
 

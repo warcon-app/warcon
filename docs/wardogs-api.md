@@ -362,8 +362,8 @@ is said where it was.
   `request_too_large`. A long list goes in several requests, each with the `ETag` of the one before as
   its `If-Match`. Values are strings as the config text has them, and in a list whose entries have a
   key (`QueuePlayerPriorities`: the SteamID) `add` replaces the entry with that key and `remove` takes
-  the key alone. Warcon writes the document whole while it fits 64 KB and sends what changed this way
-  past that (`src/lib/server/config-edits.ts`); no live server's answer has been seen yet.
+  the key alone. All of it from the WARDOGS team's reference (`reference/pages/changing-settings.json`);
+  no live server has been seen to take one, so Warcon does not use it.
 - **`PUT /v1/config` refuses the whole save** with 422 `validation_failed` when any value in the
   document is outside its limit, `errors` naming each section and key; keys RCON may not change are
   kept from the file and reported in `keptFromFile` (`notAnRconSetting`, `notEditableInRcon`,
@@ -384,10 +384,9 @@ is said where it was.
   once; a player listed twice has the better tier, and reserved slots still come before every tier.
   Routes `POST /v1/queue-tiers`, `POST /v1/queue-tiers/remove`, `DELETE /v1/queue-tiers/{steamId}` and
   `DELETE /v1/queue-tiers` (all of them). A full list is some 600 KB, far past the 64 KB a request may
-  be, so a document that carries a long one can no longer be written whole: the next change to it goes
-  by `PATCH`. Warcon writes the setting through the document (`src/lib/queue-doc.ts`, `setTiers` in
-  `src/lib/server/lists-sync.ts`) and uses none of the routes; no live server has been seen to take one
-  yet.
+  be, so a document that carries a long one can no longer be written whole. Warcon writes the setting
+  through the document (`src/lib/queue-doc.ts`, `setTiers` in `src/lib/server/lists-sync.ts`), as many
+  as fit, and uses none of the routes; no live server has been seen to take one yet.
 - **Sign-in lockout**: failed sign-ins are counted per source address, and over
   `auth.maxAttemptsPerMinute` every route but `/v1/health` answers 429 `auth_locked_out` for
   `auth.cooldownSeconds`, the right password included.

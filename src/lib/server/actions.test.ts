@@ -163,8 +163,7 @@ test('capabilities keeps every flag on for a build that serves the full console 
 		'GET /v1/chat',
 		'GET /v1/chat/terms',
 		'POST /v1/chat/terms',
-		'GET /v1/feed',
-		'PATCH /v1/config'
+		'GET /v1/feed'
 	];
 	const tiers = {
 		id: 'WDGameSession.QueuePlayerPriorities',
@@ -173,13 +172,31 @@ test('capabilities keeps every flag on for a build that serves the full console 
 		array: true,
 		editableInRcon: true
 	};
-	const config = { writable: true, edit: '/v1/config' };
+	const config = { writable: true };
 	const client: any = { json: async () => ({ routes: full, config, settings: [tiers] }) };
 	const r: any = await ACTIONS.capabilities.run(client, {});
 	expect(Object.values(r.features).every(Boolean)).toBe(true);
-	// the tiers of the join queue are a setting, not a route: one RCON may change
-	for (const settings of [undefined, [], [{ ...tiers, editableInRcon: false }]]) {
-		const part: any = { json: async () => ({ routes: full, config, settings }) };
+	// the tiers of the join queue are a setting, not a route: one RCON may change, in a file it may
+	// write
+	const without = [
+		...[
+			undefined,
+			'all',
+			[],
+			[null, { ...tiers, section: '/Script/WDGame.WDGameStateSession' }],
+			[{ ...tiers, key: 'DefaultReservedPlayerIds' }],
+			[{ ...tiers, editableInRcon: false }],
+			[{ ...tiers, editableInRcon: 'yes' }],
+			[{ ...tiers, fileOnly: true }],
+			[{ ...tiers, lockedBy: '-QueueTiers' }],
+			[{ ...tiers, available: false }]
+		].map((settings) => ({ routes: full, config, settings })),
+		{ routes: full, config: { writable: false }, settings: [tiers] },
+		{ routes: full, settings: [tiers] },
+		{ routes: full.filter((x) => x !== 'PUT /v1/config'), config, settings: [tiers] }
+	];
+	for (const answer of without) {
+		const part: any = { json: async () => answer };
 		expect(((await ACTIONS.capabilities.run(part, {})) as any).features.queueTiers).toBe(false);
 	}
 	// Season 3's chat counts only with all three of its routes

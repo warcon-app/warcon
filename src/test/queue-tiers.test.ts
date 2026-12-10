@@ -3,11 +3,10 @@
 // build without tiers does, and who sees whom in the server's list.
 import { afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { join } from 'node:path';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull } from 'drizzle-orm';
 import type { Env } from '$lib/server/env';
 import { getOrg, getServer, type SessionUser } from '$lib/server/access';
 import { readConfig } from '$lib/server/actions';
-import { writeConfig } from '$lib/server/config-edits';
 import { encryptSecret } from '$lib/server/crypto';
 import {
 	auditLog,
@@ -28,7 +27,7 @@ import {
 	writeSnapshot
 } from '$lib/server/lists-sync';
 import { WardogsClient } from '$lib/server/rcon';
-import { MAX_QUEUE, queueFromText, queueIntoText, type Tier } from '$lib/queue-doc';
+import { queueFromText, queueIntoText, type Tier } from '$lib/queue-doc';
 import { reservedFromText } from '$lib/reserved-doc';
 import type { ListEntryView, ServerQueueView, SlotGroupView, TierCandidate } from '$lib/types';
 import { gateway } from '$lib/server/gateway';
@@ -91,7 +90,8 @@ describe.skipIf(!hasTestDb)('queue priority', () => {
 			/** given a tier there by another tool */
 			outside: async (...entries: [string, Tier][]) => {
 				const doc = await readConfig(client);
-				const r = await writeConfig(client, doc, queueIntoText(doc.text, new Map(entries)));
+				const text = queueIntoText(doc.text, new Map(entries));
+				const r = await client.configCall('PUT', '/v1/config', text, doc.revision);
 				expect(r.status).toBe(200);
 			},
 			sync: async () =>
@@ -326,27 +326,15 @@ describe.skipIf(!hasTestDb)('queue priority', () => {
 	test('a build that stops taking tiers is given none, and the ones there can still be taken off', async () => {
 		const t = await setup();
 		const g = await t.group('Everyone', { tier: 3 });
-		await g.fill(many(1500));
+		await g.fill(many(3));
 		await t.sync();
-		expect(Buffer.byteLength(await t.text())).toBeGreaterThan(65_536);
 		process.env.MOCK_LIVE_BUILD = 'true';
 		await g.add(A);
 		expect(await t.sync()).toMatchObject({ added: 0, removed: 0, failed: 0 });
-		expect((await t.queue()).size).toBe(1500);
-		// too long to be written whole, so nothing goes in; switched off, the group comes out, and the
-		// file has room again
-		const slot = { id: newId(), listId: t.orgList.id, steamId: B, addedByName: 'owner' };
-		await env.db.insert(listEntries).values(slot);
-		expect(await t.sync()).toMatchObject({ added: 0, failed: 1 });
+		expect((await t.queue()).size).toBe(3);
 		await g.switch(false);
-		expect(await t.sync()).toMatchObject({ removed: 1500 });
+		expect(await t.sync()).toMatchObject({ removed: 3, failed: 0 });
 		expect((await t.queue()).size).toBe(0);
-		await env.db
-			.update(serverListState)
-			.set({ attemptedAt: null })
-			.where(eq(serverListState.serverId, t.id));
-		expect(await t.sync()).toMatchObject({ added: 1, failed: 0 });
-		expect(await t.slots()).toContain(B);
 	});
 
 	test('a file that cannot be read says nothing of who has a tier: nothing is given up', async () => {
@@ -433,52 +421,67 @@ describe.skipIf(!hasTestDb)('queue priority', () => {
 		expect(own.body).toMatchObject({ total: 1, entries: [{ steamId: A }] });
 	});
 
-	test('far more players than the file has room for, and the slots still go in after them', async () => {
+	test('as many go in as the config file has room for, the better tiers first; slots still do', async () => {
 		const t = await setup();
-		const g = await t.group('Everyone', { tier: 5 });
-		const all = many(3000);
-		await g.fill(all);
-		expect(await t.sync()).toMatchObject({ ok: true, added: 3000, failed: 0 });
-		expect((await t.queue()).size).toBe(3000);
-		expect(Buffer.byteLength(await t.text())).toBeGreaterThan(65_536);
+		// up to here of the 64 KB a file may be, which leaves some of it for slots
+		const ROOM = 65_536 - 2048 - 8192;
+		const LINE = `.QueuePlayerPriorities=(Tier=5,SteamId="${A}")\n`.length;
+		const size = async () => Buffer.byteLength(await t.text());
+		const spread = async () => {
+			const tiers = [...(await t.queue()).values()];
+			return [1, 4, 5].map((tier) => tiers.filter((x) => x === tier).length);
+		};
+		const all = many(1500);
+		const low = await t.group('Everyone', { tier: 5 });
+		await low.fill(all);
+		const top = await t.group('Top', { tier: 1 });
+		await top.fill(many(100, 5000));
+		const r = await t.sync();
+		const [first, , last] = await spread();
+		expect(first).toBe(100);
+		expect(last).toBeGreaterThan(300);
+		expect(r).toMatchObject({ ok: true, added: 100 + last, failed: 1500 - last });
+		expect(await size()).toBeLessThanOrEqual(ROOM);
+		expect(await size()).toBeGreaterThan(ROOM - LINE);
+		const placed = await t.queue();
+		const out = all.find((id) => !placed.has(id))!;
+		const full = [
+			'failed',
+			"Could not add: The server's config file has no room for more queue priorities."
+		];
+		expect(await low.standing(out)).toEqual(full);
 
+		// the file is written whole each time: a slot still goes in, and a group that changes its tier
+		// takes no more room than it has
 		await env.db
 			.insert(listEntries)
 			.values({ id: newId(), listId: t.orgList.id, steamId: A, addedByName: 'owner' });
+		expect(await t.sync()).toMatchObject({ ok: true, added: 1, removed: 0, failed: 0 });
+		expect(await t.slots()).toContain(A);
+		await low.change({ tier: 4 });
+		expect(await t.sync()).toMatchObject({ ok: true, added: last, removed: 0 });
+		expect(await spread()).toEqual([100, last, 0]);
+
+		// nobody is taken out for a better tier; who leaves makes room, and it goes to that one first
+		await top.add(B);
+		expect(await t.sync()).toMatchObject({ added: 0 });
+		expect(await top.standing(B)).toEqual(full);
 		await env.db
 			.update(listEntries)
 			.set({ removedAt: new Date() })
-			.where(and(eq(listEntries.listId, g.id), eq(listEntries.steamId, all[7])));
-		await g.change({ tier: 4 });
-		expect(await t.sync()).toMatchObject({ ok: true, added: 3000, removed: 1, failed: 0 });
-		expect(await t.slots()).toContain(A);
-		const queue = await t.queue();
-		expect([queue.size, queue.has(all[7]), new Set(queue.values())]).toEqual([
-			2999,
-			false,
-			new Set<Tier>([4])
-		]);
-		const copy = await env.db
-			.select()
-			.from(serverQueueTiers)
-			.where(eq(serverQueueTiers.serverId, t.id));
-		expect(copy).toHaveLength(2999);
-	});
-
-	test('past what the game takes the better tiers go in, and the rest say so', async () => {
-		const t = await setup();
-		await t.outside(...many(MAX_QUEUE - 1).map((x) => [x, 2] as [string, Tier]));
-		await t.look();
-		const low = await t.group('Low', { tier: 4 });
-		const top = await t.group('Top', { tier: 1 });
-		await low.add(A);
-		await top.add(B);
-		expect(await t.sync()).toMatchObject({ ok: true, added: 1, failed: 1 });
-		expect([await t.tierOf(A), await t.tierOf(B)]).toEqual([null, 1]);
-		expect(await low.standing(A)).toEqual([
-			'failed',
-			'Could not add: The server has 10,000 queue priorities, the most the game takes.'
-		]);
+			.where(
+				and(
+					eq(listEntries.listId, low.id),
+					inArray(listEntries.steamId, all.filter((id) => placed.has(id)).slice(0, 3))
+				)
+			);
+		await env.db
+			.update(serverListState)
+			.set({ attemptedAt: null })
+			.where(eq(serverListState.serverId, t.id));
+		expect(await t.sync()).toMatchObject({ removed: 3 });
+		expect(await t.tierOf(B)).toBe(1);
+		expect(await size()).toBeLessThanOrEqual(ROOM);
 	});
 
 	test('a server that refuses a tier still takes its slots', async () => {

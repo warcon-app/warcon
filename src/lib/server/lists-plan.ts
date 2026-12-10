@@ -208,6 +208,12 @@ export interface SyncPlan {
 const byKind = (rows: StateLike[], kind: PlanKind) =>
 	new Map(rows.filter((r) => r.kind === kind).map((r) => [r.steamId, r]));
 
+/** What a tier is marked failed with when the server's config file has no room for it (setTiers). */
+export const NO_ROOM =
+	"Could not add: The server's config file has no room for more queue priorities.";
+/** How many of those are tried again at once. */
+const NO_ROOM_RETRIES = 100;
+
 const withinBackoff = (s: StateLike | undefined, now: Date, retryAfterMs: number): boolean =>
 	!!s &&
 	s.state === 'failed' &&
@@ -273,21 +279,32 @@ export function planSync(i: PlanInput): SyncPlan {
 	);
 	// One the panel gave a tier is put right when the server has another for them; one who was given
 	// theirs outside the panel keeps it, as a local slot is kept.
+	const given = byKind(i.state, 'queue');
+	const queue = i.desired.queue.map((d) => ({
+		kind: 'queue' as const,
+		steamId: d.steamId,
+		listId: d.listId,
+		reason: '',
+		priority: d.tier,
+		tier: d.tier
+	}));
+	// Of those the file had no room for only the best few are tried again, and the next few once those
+	// are in: a list can want thousands more than fit, and each one tried is a row written.
+	const noRoom = (d: PlanAdd) => given.get(d.steamId)?.error === NO_ROOM;
+	const next = new Set<PlanAdd>(
+		queue
+			.filter(noRoom)
+			.sort((a, b) => a.priority - b.priority || (a.steamId < b.steamId ? -1 : 1))
+			.slice(0, NO_ROOM_RETRIES)
+	);
 	plan.adds.push(
 		...settle(
 			'queue',
-			i.desired.queue.map((d) => ({
-				kind: 'queue' as const,
-				steamId: d.steamId,
-				listId: d.listId,
-				reason: '',
-				priority: d.tier,
-				tier: d.tier
-			})),
+			queue,
 			i.observed.queue,
-			byKind(i.state, 'queue'),
+			given,
 			(d) => i.observed.queue.get(d.steamId) === d.tier
-		)
+		).filter((d) => !noRoom(d) || next.has(d))
 	);
 	return plan;
 }
