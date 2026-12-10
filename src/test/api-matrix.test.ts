@@ -151,6 +151,7 @@ const MATRIX: Record<string, Policy | typeof PER_LIST> = {
 	'GET api/servers/[id]/matches': 'cap:server.view',
 	'GET api/servers/[id]/matches/[matchId]': 'cap:server.view',
 	'GET api/servers/[id]/lists/state': 'cap:server.view',
+	'GET api/servers/[id]/lists/queue': 'cap:server.view',
 	'GET api/servers/[id]/players/[steamId]': 'cap:server.view',
 	'GET api/servers/[id]/players/[steamId]/career': 'cap:server.view',
 	'POST api/servers/[id]/players/[steamId]/steam': 'cap:server.view',

@@ -4,6 +4,7 @@ import type { OrgRole } from '$lib/server/access';
 import type { BuiltinRole, Capability } from '$lib/capabilities';
 import type { BanReason } from '$lib/ban-reasons';
 import type { ManualRestart } from '$lib/uptime';
+import type { Tier } from '$lib/queue-doc';
 
 export type { OrgRole, Capability, BuiltinRole };
 
@@ -100,6 +101,8 @@ export interface Features {
 	chat: boolean;
 	/** GET /v1/feed: the game's report on its kill feed (Season 2 on) */
 	feed: boolean;
+	/** the tiers of the join queue are a setting RCON may change (0.3.3 on) */
+	queueTiers: boolean;
 }
 
 export interface FactionScore {
@@ -804,6 +807,8 @@ export interface OrgListsView {
 export interface SlotGroupView {
 	id: string;
 	name: string;
+	/** the tier of the join queue it gives its players (1 is let in first); null: a reserved slot */
+	tier: Tier | null;
 	/** on right now */
 	on: boolean;
 	/** when the window opens; null when it is open since it was switched on, or there is none */
@@ -857,6 +862,29 @@ export interface ReservedSlotState {
 	group: string | null;
 	/** when the panel lifts the slot; null for a permanent one (or one not managed) */
 	expiresAt: string | null;
+}
+
+/** One player's tier of a server's join queue, as its Reserved slots page shows it. */
+export interface QueueTierView {
+	steamId: string;
+	/** last name seen on the org's servers, else the Steam persona, else null */
+	name: string | null;
+	/** the tier they have there; while it waits to be put there, the one they are to have */
+	tier: Tier;
+	state: ListEntryState;
+	/** the organisation's group it comes from, for staff; null otherwise, and for a local one */
+	group: string | null;
+	/** when the panel lifts it; null for a permanent one (or one the panel did not give) */
+	expiresAt: string | null;
+}
+
+/** Who has which tier of a server's join queue: the best tiers first, a page at a time. */
+export interface ServerQueueView {
+	/** players per tier, tier 1 first, whatever was searched for */
+	counts: number[];
+	/** how many match the search (all, without one) */
+	total: number;
+	entries: QueueTierView[];
 }
 
 /** Per-server view of which bans and reserved slots the org lists manage; for the players page. */

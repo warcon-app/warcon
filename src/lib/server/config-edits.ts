@@ -9,6 +9,7 @@
 // the write at hand and nothing of it is kept.
 import { parseIni, unquote } from '../config-doc';
 import { S_SESSION } from '../config-fields';
+import { parseQueueEntry, QUEUE_KEY } from '../queue-doc';
 import { RESERVED_KEY } from '../reserved-doc';
 import type { WardogsClient } from './rcon';
 
@@ -54,6 +55,10 @@ export function editableSettings(caps: any): EditableSettings | null {
 	return out;
 }
 
+/** Whether a capabilities document lists a setting RCON may change. */
+export const canEdit = (caps: unknown, section: string, key: string): boolean =>
+	!!editableSettings(caps)?.has(at(section, key));
+
 /** What the server lets RCON change one at a time, asked of it. */
 const settingsOf = async (client: WardogsClient): Promise<EditableSettings | null> =>
 	editableSettings(await client.json('GET', '/v1/capabilities'));
@@ -76,7 +81,9 @@ export type ConfigEdit =
  * taken off by what this makes of their entry. Any other list is set whole, since its order counts.
  */
 const PLAYER_LISTS = new Map<string, (entry: string) => string>([
-	[at(S_SESSION, RESERVED_KEY), unquote]
+	[at(S_SESSION, RESERVED_KEY), unquote],
+	// the game knows a queue priority by its SteamID: one added replaces the player's
+	[at(S_SESSION, QUEUE_KEY), (entry) => parseQueueEntry(entry)?.steamId ?? entry]
 ]);
 
 const settingsIn = (text: string) =>

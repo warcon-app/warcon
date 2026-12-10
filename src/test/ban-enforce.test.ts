@@ -87,7 +87,7 @@ describe.skipIf(!hasTestDb)('bans enforced by the panel', () => {
 			waitMs: 0,
 			lane: 'held',
 			client: t.client,
-			observed: { bans: [], reserved: [], configured: [] }
+			observed: { bans: [], reserved: [], configured: [], queue: new Map() }
 		});
 		expect(t.sent).toEqual([]);
 		expect(result.bans?.map((b) => b.steamId)).toEqual([STEAM]);

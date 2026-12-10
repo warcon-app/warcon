@@ -393,6 +393,13 @@
       "when": 1796229378425,
       "tag": "0055_org_chat_names",
       "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1796930414958,
+      "tag": "0056_queue_tiers",
+      "breakpoints": true
     }
   ]
 }

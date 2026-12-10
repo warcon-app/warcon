@@ -14,11 +14,13 @@ import { actionParts } from '$lib/server/players';
 import {
 	apiKeys,
 	listEntries,
+	lists,
 	orgMembers,
 	orgRoles,
 	playerSessions,
 	serverBans,
 	serverGrants,
+	serverLists,
 	serverReserved,
 	triggers,
 	user
@@ -541,6 +543,13 @@ describe.skipIf(!hasTestDb)('the player page', () => {
 			seconds: 1200 + 300,
 			holdsSlot: { until: SLOT_UNTIL.toISOString() }
 		};
+		// a group that gives them a tier of the join queue, for good, holds no slot for them
+		const vip = `vip_${w.org.id}`;
+		await env.db
+			.insert(lists)
+			.values({ id: vip, orgId: w.org.id, kind: 'reserve', name: 'VIP', tier: 1 });
+		await env.db.insert(serverLists).values({ serverId: w.server.id, listId: vip });
+		await env.db.insert(listEntries).values({ id: vip, listId: vip, steamId: PLAYER });
 		for (const who of READERS) {
 			const seen = (await read(who)).seedReward;
 			// two has no rule, so its readers have nothing to see either way

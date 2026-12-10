@@ -1,5 +1,5 @@
-// The list sync: pushes each org's ban and reserved-slot lists, and each server's own reserved
-// slots, to its game servers. The worker runs it on a schedule inside its observations (planning
+// The list sync: pushes each org's ban and reserved-slot lists, each server's own reserved slots
+// and the queue tiers its groups give to its game servers. The worker runs it on a schedule inside its observations (planning
 // against the snapshot it keeps in server_bans and server_reserved, and re-reading the server
 // before it changes anything); the API runs it right after an admin edits a list, so the toast
 // can say where the change landed.
@@ -19,6 +19,7 @@ import { takesEdits, writeConfig } from './config-edits';
 import { withServer, type Priority } from './dispatcher';
 import { classifyGameError, GameError, WardogsClient } from './rcon';
 import { S_SESSION } from '$lib/config-fields';
+import { isTier, MAX_QUEUE, queueFromText, queueIntoText, type Tier } from '$lib/queue-doc';
 import { RESERVED_KEY, reservedFromText, reservedIntoText } from '$lib/reserved-doc';
 import {
 	listEntries,
@@ -29,6 +30,7 @@ import {
 	serverListState,
 	serverListSync,
 	serverLists,
+	serverQueueTiers,
 	serverReserved,
 	servers,
 	user,
@@ -47,6 +49,7 @@ import {
 	type Kind,
 	type PlanAdd,
 	type PlanInput,
+	type PlanKind,
 	type PanelBan,
 	type SyncPlan
 } from './lists-plan';
@@ -68,6 +71,8 @@ export interface Observed {
 	 * list, on a build that has no document or edits both at once). The sync plans against this.
 	 */
 	configured: string[];
+	/** who has which tier of the join queue; empty on a build that has none */
+	queue: Map<string, Tier>;
 }
 
 export interface SyncResult extends ListSyncServer {
@@ -141,7 +146,8 @@ export async function desiredFor(
 			kind: lists.kind,
 			listServerId: lists.serverId,
 			isDefault: lists.isDefault,
-			listName: lists.name
+			listName: lists.name,
+			tier: lists.tier
 		})
 		.from(serverLists)
 		.innerJoin(lists, eq(lists.id, serverLists.listId))
@@ -153,11 +159,12 @@ export async function desiredFor(
 			kind: r.kind,
 			serverId: r.listServerId,
 			isDefault: r.isDefault,
-			listName: r.listName
+			listName: r.listName,
+			tier: isTier(r.tier) ? r.tier : null
 		})),
 		now
 	);
-	const { bans, reserved } = desiredOf(active);
+	const { bans, reserved, queue } = desiredOf(active);
 	if (org.membersReserved) {
 		// Members who set a SteamID get a slot from the org's default reserve list, unless the org
 		// has banned them.
@@ -186,7 +193,7 @@ export async function desiredFor(
 					});
 		}
 	}
-	return { bans, reserved };
+	return { bans, reserved, queue };
 }
 
 /** Members of the org who linked a SteamID on their account and are not disabled. */
@@ -240,13 +247,25 @@ export async function expireEntries(env: Env): Promise<{ lifted: number; orgIds:
 	if (!rows.length) return { lifted: 0, orgIds: [] };
 	const listIds = [...new Set(rows.map((r) => r.listId))];
 	const owners = await env.db
-		.select({ listId: lists.id, kind: lists.kind, orgId: lists.orgId, orgName: organizations.name })
+		.select({
+			listId: lists.id,
+			kind: lists.kind,
+			tier: lists.tier,
+			orgId: lists.orgId,
+			orgName: organizations.name
+		})
 		.from(lists)
 		.innerJoin(organizations, eq(organizations.id, lists.orgId))
 		.where(inArray(lists.id, listIds));
 	await env.db.update(lists).set({ updatedAt: now }).where(inArray(lists.id, listIds));
 	for (const o of owners) {
 		const ids = rows.filter((r) => r.listId === o.listId).map((r) => r.steamId);
+		const [one, many] =
+			o.kind === 'ban'
+				? ['ban', 'bans']
+				: o.tier === null
+					? ['reserved slot', 'reserved slots']
+					: ['queue priority', 'queue priorities'];
 		await writeAudit(env, null, {
 			actorName: 'list sync',
 			orgId: o.orgId,
@@ -254,7 +273,7 @@ export async function expireEntries(env: Env): Promise<{ lifted: number; orgIds:
 			action: 'list.expire',
 			target: ids.join(', '),
 			outcome: 'ok',
-			message: `${ids.length} ${o.kind === 'ban' ? 'ban' : 'reserved slot'}${ids.length === 1 ? '' : 's'} expired in ${o.orgName}`,
+			message: `${ids.length} ${ids.length === 1 ? one : many} expired in ${o.orgName}`,
 			detail: { orgId: o.orgId, org: o.orgName, steamIds: ids }
 		}).catch((err) => console.error('[warcon] list.expire audit', forLog(err)));
 	}
@@ -262,7 +281,7 @@ export async function expireEntries(env: Env): Promise<{ lifted: number; orgIds:
 }
 
 async function snapshotObserved(env: Env, serverId: string): Promise<Observed> {
-	const [bans, reserved] = await Promise.all([
+	const [bans, reserved, queue] = await Promise.all([
 		env.db.select().from(serverBans).where(eq(serverBans.serverId, serverId)),
 		env.db
 			.select({
@@ -271,7 +290,8 @@ async function snapshotObserved(env: Env, serverId: string): Promise<Observed> {
 				live: serverReserved.live
 			})
 			.from(serverReserved)
-			.where(eq(serverReserved.serverId, serverId))
+			.where(eq(serverReserved.serverId, serverId)),
+		tiersOn(env.db, serverId)
 	]);
 	return {
 		bans: bans.map((b) => ({
@@ -281,8 +301,18 @@ async function snapshotObserved(env: Env, serverId: string): Promise<Observed> {
 			bannedAtUtc: b.bannedAtUtc
 		})),
 		reserved: reserved.filter((r) => r.live).map((r) => r.steamId),
-		configured: reserved.filter((r) => r.configured).map((r) => r.steamId)
+		configured: reserved.filter((r) => r.configured).map((r) => r.steamId),
+		queue
 	};
+}
+
+/** Who has which tier of a server's join queue, as the worker last saw it. */
+async function tiersOn(db: DbOrTx, serverId: string): Promise<Map<string, Tier>> {
+	const rows = await db
+		.select({ steamId: serverQueueTiers.steamId, tier: serverQueueTiers.tier })
+		.from(serverQueueTiers)
+		.where(eq(serverQueueTiers.serverId, serverId));
+	return new Map(rows.flatMap((r) => (isTier(r.tier) ? [[r.steamId, r.tier] as const] : [])));
 }
 
 const isSteamId = (id: string) => /^\d{17}$/.test(id);
@@ -291,8 +321,9 @@ const isSteamId = (id: string) => /^\d{17}$/.test(id);
  * Reads the server's ban list and reserved slots, one request at a time (one in flight per
  * server). On a build that takes reserved slots through its config document, the document is read
  * too: the running list only catches up with it at the next restart, so a slot withdrawn and given
- * back before then would read as already there. Only the reserved ids leave the document; its text
- * (which carries the RCON password) is never kept.
+ * back before then would read as already there. The document is also where a build keeps the tiers
+ * of its join queue. Only the ids and the tiers leave it; its text (which carries the RCON password)
+ * is never kept.
  */
 export async function liveObserved(
 	client: WardogsClient,
@@ -303,18 +334,31 @@ export async function liveObserved(
 		(await ACTIONS.reserved.run(client, {})) as { reserved: string[] }
 	).reserved.filter(isSteamId);
 	let configured = reserved;
-	if (!features?.reservedSlots) {
+	let queue = new Map<string, Tier>();
+	if (!features?.reservedSlots || features.queueTiers) {
 		try {
-			configured = reservedFromText((await readConfig(client)).text).filter(isSteamId);
+			const { text } = await readConfig(client);
+			if (!features?.reservedSlots) configured = reservedFromText(text).filter(isSteamId);
+			queue = queueFromText(text);
 		} catch (err) {
 			// a build too old to serve the document keeps its list in the running server alone
 			if (!(err instanceof GameError && err.code === 'no_route')) throw err;
 		}
 	}
-	return { bans: bans.bans.filter((b) => isSteamId(b.steamId)), reserved, configured };
+	return { bans: bans.bans.filter((b) => isSteamId(b.steamId)), reserved, configured, queue };
 }
 
-/** Rewrites the poller's copies of a server's ban list and reserved slots. */
+/** How many rows go in one statement: some lists have thousands, and a statement takes 65,535 values. */
+const CHUNK = 1000;
+const chunks = <T>(rows: T[]): T[][] =>
+	Array.from({ length: Math.ceil(rows.length / CHUNK) }, (_, i) =>
+		rows.slice(i * CHUNK, (i + 1) * CHUNK)
+	);
+
+/**
+ * Rewrites the poller's copies of a server's ban list and reserved slots, and of its queue tiers the
+ * rows that changed.
+ */
 export async function writeSnapshot(
 	env: Env,
 	serverId: string,
@@ -380,6 +424,21 @@ export async function writeSnapshot(
 				.onConflictDoUpdate({
 					target: [serverReserved.serverId, serverReserved.steamId],
 					set: { configured: sql`excluded.configured`, live: sql`excluded.live`, seenAt: ts }
+				});
+		const had = await tiersOn(tx, serverId);
+		for (const gone of chunks([...had.keys()].filter((id) => !observed.queue.has(id))))
+			await tx
+				.delete(serverQueueTiers)
+				.where(
+					and(eq(serverQueueTiers.serverId, serverId), inArray(serverQueueTiers.steamId, gone))
+				);
+		for (const changed of chunks([...observed.queue].filter(([id, tier]) => had.get(id) !== tier)))
+			await tx
+				.insert(serverQueueTiers)
+				.values(changed.map(([steamId, tier]) => ({ serverId, steamId, tier })))
+				.onConflictDoUpdate({
+					target: [serverQueueTiers.serverId, serverQueueTiers.steamId],
+					set: { tier: sql`excluded.tier` }
 				});
 	});
 }
@@ -537,13 +596,17 @@ async function run(
 		.where(eq(serverListSync.serverId, server.id))
 		.limit(1);
 
+	// Tiers of the join queue are a setting of builds from 0.3.3. On an older one those wanted wait,
+	// and the server's line on the lists' page says so; a build not asked yet is asked below.
+	let tiers = opts.features?.queueTiers ?? true;
+	const waiting = () => (!tiers && desired.queue.length ? NO_QUEUE_TIERS : '');
 	const planWith = (observed: Observed) =>
 		planSync({
 			now,
 			retryAfterMs: RETRY_AFTER_MS,
-			desired,
-			observed: { reserved: observed.configured },
-			state
+			desired: tiers ? desired : { ...desired, queue: [] },
+			observed: { reserved: observed.configured, queue: observed.queue },
+			state: tiers ? state : state.filter((s) => s.kind !== 'queue')
 		});
 
 	// Plan against what we last saw; before touching the server, look again.
@@ -553,10 +616,11 @@ async function run(
 	let client = opts.client;
 	let reserve: ReserveMode = { writable: true, viaConfig: false };
 	if (!planHasWork(plan) && plan.confirms.length === 0 && plan.deletes.length === 0) {
-		await bookkeep(env, server.id, { syncedAt: now, lastError: '' });
+		await bookkeep(env, server.id, { syncedAt: now, lastError: waiting() });
 		return {
 			...base,
 			ok: true,
+			error: waiting(),
 			observed: flat(observed),
 			bans: panelBans
 		};
@@ -581,11 +645,14 @@ async function run(
 					writable: features.reservedSlots || features.configDocument,
 					viaConfig: !features.reservedSlots
 				};
+				tiers = !!features.queueTiers;
 			} catch (err) {
 				// A build too old to report capabilities still has the routes. One that could not be
 				// asked is not taken for one: 0.3.3 refuses a slot sent their way.
 				if (!(err instanceof GameError && err.code === 'no_route')) throw err;
+				tiers = false;
 			}
+			if (!tiers) plan = planWith(observed);
 		}
 	} catch (err) {
 		const message = syncPhrase(err);
@@ -597,7 +664,7 @@ async function run(
 	const outcome = await execute(client, plan, observed, reserve);
 	await record(env, server.id, plan, outcome, now, {
 		syncedAt: now,
-		lastError: outcome.aborted ?? ''
+		lastError: outcome.aborted ?? waiting()
 	});
 
 	const failedNow = [...outcome.failedAdds, ...outcome.failedRemoves];
@@ -621,9 +688,11 @@ async function run(
 			message: parts.join(', '),
 			detail: {
 				reason: opts.reason,
-				added: outcome.added.map(refOf),
-				removed: outcome.removed.map(refOf),
-				failed: failedNow.map((f) => ({ kind: f.kind, steamId: f.steamId, error: f.error }))
+				added: outcome.added.slice(0, MAX_REFS).map(refOf),
+				removed: outcome.removed.slice(0, MAX_REFS).map(refOf),
+				failed: failedNow
+					.slice(0, MAX_REFS)
+					.map((f) => ({ kind: f.kind, steamId: f.steamId, error: f.error }))
 			}
 		}).catch((err) => console.error('[warcon] lists.sync audit', forLog(err)));
 	}
@@ -633,13 +702,15 @@ async function run(
 		added: outcome.added.length,
 		removed: outcome.removed.length,
 		failed: failedNow.length,
-		error: outcome.aborted ?? '',
+		error: outcome.aborted ?? waiting(),
 		observed: flat(outcome.observed),
 		bans: panelBans
 	};
 }
 
-const refOf = (r: { kind: Kind; steamId: string }) => `${r.kind}:${r.steamId}`;
+/** The most players one run's row in the trail names; its message has the count of them all. */
+const MAX_REFS = 1000;
+const refOf = (r: { kind: PlanKind; steamId: string }) => `${r.kind}:${r.steamId}`;
 const flat = (o: Observed) => ({
 	bans: o.bans.map((b) => b.steamId),
 	reserved: o.reserved,
@@ -647,7 +718,7 @@ const flat = (o: Observed) => ({
 });
 
 interface Failed {
-	kind: Kind;
+	kind: PlanKind;
 	steamId: string;
 	listId?: string;
 	error: string;
@@ -663,6 +734,8 @@ interface Outcome {
 	observed: Observed;
 }
 
+const NO_QUEUE_TIERS = "Queue priority needs game 0.3.3; this server's build is older.";
+const QUEUE_FULL = `The server has ${MAX_QUEUE.toLocaleString('en')} queue priorities, the most the game takes.`;
 const NO_RESERVED_ROUTES =
 	'This server build has no reserved-slot routes and its config document is not writable, so the panel cannot place reserved slots on it.';
 
@@ -673,7 +746,13 @@ interface ReserveMode {
 	viaConfig: boolean;
 }
 
-/** Every reserved-slot change the plan holds, the way this build takes them. */
+const ofKind = (plan: SyncPlan, kind: PlanKind): SyncPlan => ({
+	...plan,
+	adds: plan.adds.filter((a) => a.kind === kind),
+	removes: plan.removes.filter((r) => r.kind === kind)
+});
+
+/** Every change the plan holds, the way this build takes them. */
 async function execute(
 	client: WardogsClient,
 	plan: SyncPlan,
@@ -689,25 +768,29 @@ async function execute(
 		observed: {
 			bans: before.bans,
 			reserved: [...before.reserved],
-			configured: [...before.configured]
+			configured: [...before.configured],
+			queue: new Map(before.queue)
 		}
 	};
-	if (!planHasWork(plan)) return out;
-	if (!reserve.writable) {
-		for (const r of plan.removes)
+	const slots = ofKind(plan, 'reserve');
+	if (planHasWork(slots) && !reserve.writable) {
+		for (const r of slots.removes)
 			out.failedRemoves.push({ ...r, error: `Could not remove: ${NO_RESERVED_ROUTES}` });
-		for (const a of plan.adds)
+		for (const a of slots.adds)
 			out.failedAdds.push({ ...a, error: `Could not add: ${NO_RESERVED_ROUTES}` });
-		return out;
-	}
-	return reserve.viaConfig ? throughDocument(client, plan, out) : oneByOne(client, plan, out);
+	} else if (planHasWork(slots))
+		await (reserve.viaConfig ? throughDocument : oneByOne)(client, slots, out);
+	// In a write of their own: a server that refuses a tier still gets its slots.
+	const tiers = ofKind(plan, 'queue');
+	if (planHasWork(tiers) && !out.aborted) await setTiers(client, tiers, out);
+	return out;
 }
 
 /**
  * On a build with the live routes: removes, then adds, one call at a time, each changing the
  * running list and the document together; stops at the first sign the server is gone.
  */
-async function oneByOne(client: WardogsClient, plan: SyncPlan, out: Outcome): Promise<Outcome> {
+async function oneByOne(client: WardogsClient, plan: SyncPlan, out: Outcome): Promise<void> {
 	const lists = () => [out.observed.reserved, out.observed.configured];
 	const drop = (steamId: string) => {
 		out.observed.reserved = out.observed.reserved.filter((id) => id !== steamId);
@@ -728,7 +811,7 @@ async function oneByOne(client: WardogsClient, plan: SyncPlan, out: Outcome): Pr
 				drop(r.steamId);
 			} else if (isUnreachable(f)) {
 				out.aborted = f.phrase;
-				return out;
+				return;
 			} else out.failedRemoves.push({ ...r, error: `Could not remove: ${f.phrase}` });
 		}
 	}
@@ -744,11 +827,10 @@ async function oneByOne(client: WardogsClient, plan: SyncPlan, out: Outcome): Pr
 				put(a.steamId);
 			} else if (isUnreachable(f)) {
 				out.aborted = f.phrase;
-				return out;
+				return;
 			} else out.failedAdds.push({ ...a, error: `Could not add: ${f.phrase}` });
 		}
 	}
-	return out;
 }
 
 /**
@@ -778,70 +860,111 @@ export function fitting(text: string, kept: string[], adds: string[]): string[] 
 }
 
 /**
- * On a build that takes reserved slots through its config document: every change for the server in
- * one write. One read, one write against the revision read, one look at the running list. On a
- * revision conflict the document is read again and the same changes made to what it now holds (an
- * add already there and a removal already gone change nothing), so the other writer's edit stays; a
- * second conflict fails the run's changes. Removals always go in; so do adds where the build takes
- * changes to one setting, and elsewhere they go in by priority while the document stays within the
- * budget, and the rest wait as failed until there is room. The document's text never leaves this
- * function and no error of the game's is kept (see syncPhrase).
+ * One change of the server's document, written against the revision read. On a conflict the document
+ * is read again and the same change made to what it now holds, so the other writer's edit stays; a
+ * second conflict is a failure. `change` gives the new text, or null when it changes nothing (and
+ * then nothing is written). The text never leaves here but to `change`.
  */
-async function throughDocument(
+async function rewrite(
 	client: WardogsClient,
-	plan: SyncPlan,
-	out: Outcome
-): Promise<Outcome> {
+	change: (text: string) => string | null | Promise<string | null>
+): Promise<boolean> {
+	for (let attempt = 0; ; attempt++) {
+		const doc = await readConfig(client);
+		if (!doc.writable) throw new GameError(400, 'The document is read-only.', 'config_readonly');
+		const text = await change(doc.text);
+		if (text === null) return false;
+		const { status, body, etag } = await writeConfig(client, doc, text);
+		const r = configResult(status, body, etag);
+		if (r.ok) return true;
+		if (!r.conflict) throw classifyGameError('PUT', '/v1/config', status, '', body);
+		if (attempt) throw new GameError(412, 'The document kept changing.', 'revision_conflict');
+	}
+}
+
+/** A write that failed: the run stops where the server is gone, else every change of it failed. */
+function refusedAll(plan: SyncPlan, out: Outcome, err: unknown): void {
+	const f = failure(err);
+	if (isUnreachable(f)) {
+		out.aborted = f.phrase;
+		return;
+	}
+	for (const r of plan.removes)
+		out.failedRemoves.push({ ...r, error: `Could not remove: ${f.phrase}` });
+	for (const a of plan.adds) out.failedAdds.push({ ...a, error: `Could not add: ${f.phrase}` });
+}
+
+/**
+ * On a build that takes reserved slots through its config document: every slot that changes in one
+ * write (see rewrite), then one look at the running list. An add already there and a removal
+ * already gone change nothing. Removals always go in; so do adds where the build takes changes to
+ * one setting, and elsewhere they go in by priority while the document stays within the budget,
+ * and the rest wait as failed until there is room.
+ */
+async function throughDocument(client: WardogsClient, plan: SyncPlan, out: Outcome): Promise<void> {
 	const adds = [...plan.adds].sort((a, b) => a.priority - b.priority);
 	const removing = new Set(plan.removes.map((r) => r.steamId));
+	let ids: string[] = [];
 	try {
-		for (let attempt = 0; ; attempt++) {
-			const doc = await readConfig(client);
-			if (!doc.writable) throw new GameError(400, 'The document is read-only.', 'config_readonly');
-			const before = reservedFromText(doc.text);
+		const written = await rewrite(client, async (text) => {
+			const before = reservedFromText(text);
 			const kept = before.filter((id) => !removing.has(id));
-			const fresh = adds.map((a) => a.steamId).filter((id) => !kept.includes(id));
-			let placing = fitting(doc.text, kept, fresh);
+			const held = new Set(kept);
+			const fresh = adds.map((a) => a.steamId).filter((id) => !held.has(id));
+			let placing = fitting(text, kept, fresh);
 			// Only what changes is sent once the document is past that, where the build takes it.
 			if (placing.length < fresh.length && (await takesEdits(client, S_SESSION, RESERVED_KEY)))
 				placing = fresh;
-			const ids = [...kept, ...placing];
+			ids = [...kept, ...placing];
 			const changed = ids.length !== before.length || ids.some((id, i) => id !== before[i]);
-			if (changed) {
-				const { status, body, etag } = await writeConfig(
-					client,
-					doc,
-					reservedIntoText(doc.text, ids)
-				);
-				const r = configResult(status, body, etag);
-				if (r.conflict) {
-					if (attempt === 0) continue;
-					throw new GameError(412, 'The document kept changing.', 'revision_conflict');
-				}
-				if (!r.ok) throw classifyGameError('PUT', '/v1/config', status, '', body);
-			}
-			const placed = new Set(ids);
-			out.removed.push(...plan.removes);
-			for (const a of adds)
-				if (placed.has(a.steamId)) out.added.push(a);
-				else out.failedAdds.push({ ...a, error: `Could not add: ${DOCUMENT_FULL}` });
-			out.observed.configured = ids.filter(isSteamId);
-			if (changed) {
-				const live = await liveReservedIds(client).catch(() => null);
-				if (live) out.observed.reserved = live.filter(isSteamId);
-			}
-			return out;
+			return changed ? reservedIntoText(text, ids) : null;
+		});
+		const placed = new Set(ids);
+		out.removed.push(...plan.removes);
+		for (const a of adds)
+			if (placed.has(a.steamId)) out.added.push(a);
+			else out.failedAdds.push({ ...a, error: `Could not add: ${DOCUMENT_FULL}` });
+		out.observed.configured = ids.filter(isSteamId);
+		if (written) {
+			const live = await liveReservedIds(client).catch(() => null);
+			if (live) out.observed.reserved = live.filter(isSteamId);
 		}
 	} catch (err) {
-		const f = failure(err);
-		if (isUnreachable(f)) {
-			out.aborted = f.phrase;
-			return out;
-		}
-		for (const r of plan.removes)
-			out.failedRemoves.push({ ...r, error: `Could not remove: ${f.phrase}` });
-		for (const a of adds) out.failedAdds.push({ ...a, error: `Could not add: ${f.phrase}` });
-		return out;
+		refusedAll(plan, out, err);
+	}
+}
+
+/**
+ * Every tier of the join queue that changes, in one write (see rewrite); the game takes them up at
+ * once. It takes MAX_QUEUE players a server, those the panel did not put there among them: past that
+ * the better tiers go in and the rest wait as failed until there is room.
+ */
+async function setTiers(client: WardogsClient, plan: SyncPlan, out: Outcome): Promise<void> {
+	const adds = [...plan.adds].sort((a, b) => a.priority - b.priority);
+	const removing = new Set(plan.removes.map((r) => r.steamId));
+	let queue = new Map<string, Tier>();
+	let set = new Map<string, Tier>();
+	try {
+		await rewrite(client, (text) => {
+			const before = queueFromText(text);
+			queue = new Map([...before].filter(([id]) => !removing.has(id)));
+			set = new Map();
+			for (const { steamId, tier } of adds)
+				if (tier && (queue.has(steamId) || queue.size < MAX_QUEUE)) {
+					queue.set(steamId, tier);
+					set.set(steamId, tier);
+				}
+			const changed =
+				queue.size !== before.size || [...queue].some(([id, tier]) => before.get(id) !== tier);
+			return changed ? queueIntoText(text, set, removing) : null;
+		});
+		out.removed.push(...plan.removes);
+		for (const a of adds)
+			if (set.has(a.steamId)) out.added.push(a);
+			else out.failedAdds.push({ ...a, error: `Could not add: ${QUEUE_FULL}` });
+		out.observed.queue = queue;
+	} catch (err) {
+		refusedAll(plan, out, err);
 	}
 }
 
@@ -865,9 +988,10 @@ async function bookkeep(env: Env, serverId: string, b: Bookkeeping): Promise<voi
  */
 async function claim(env: Env, serverId: string, adds: PlanAdd[], now: Date): Promise<void> {
 	if (!adds.length) return;
-	await env.db.transaction(async (tx) => {
-		for (const a of adds)
-			await upsertState(tx, {
+	await env.db.transaction((tx) =>
+		upsertStates(
+			tx,
+			adds.map((a) => ({
 				serverId,
 				kind: a.kind,
 				steamId: a.steamId,
@@ -876,8 +1000,9 @@ async function claim(env: Env, serverId: string, adds: PlanAdd[], now: Date): Pr
 				error: '',
 				attemptedAt: now,
 				updatedAt: now
-			});
-	});
+			}))
+		)
+	);
 }
 
 /** One transaction: state rows for what happened, the snapshot as it now stands, the sync row. */
@@ -889,7 +1014,7 @@ async function record(
 	now: Date,
 	b: Bookkeeping
 ): Promise<void> {
-	const applied = (r: { kind: Kind; steamId: string; listId: string }): StateUpsert => ({
+	const applied = (r: { kind: PlanKind; steamId: string; listId: string }): StateUpsert => ({
 		serverId,
 		kind: r.kind,
 		steamId: r.steamId,
@@ -900,7 +1025,7 @@ async function record(
 		updatedAt: now
 	});
 	const failed = (r: {
-		kind: Kind;
+		kind: PlanKind;
 		steamId: string;
 		listId?: string;
 		error: string;
@@ -922,17 +1047,18 @@ async function record(
 	];
 	const drops = [...o.removed, ...plan.deletes];
 	await env.db.transaction(async (tx) => {
-		for (const u of upserts) await upsertState(tx, u);
-		for (const d of drops)
-			await tx
-				.delete(serverListState)
-				.where(
-					and(
-						eq(serverListState.serverId, serverId),
-						eq(serverListState.kind, d.kind),
-						eq(serverListState.steamId, d.steamId)
-					)
-				);
+		await upsertStates(tx, upserts);
+		for (const kind of new Set(drops.map((d) => d.kind)))
+			for (const ids of chunks(drops.filter((d) => d.kind === kind).map((d) => d.steamId)))
+				await tx
+					.delete(serverListState)
+					.where(
+						and(
+							eq(serverListState.serverId, serverId),
+							eq(serverListState.kind, kind),
+							inArray(serverListState.steamId, ids)
+						)
+					);
 		await tx
 			.insert(serverListSync)
 			.values({ serverId, ...b, updatedAt: now })
@@ -943,20 +1069,23 @@ async function record(
 
 type StateUpsert = typeof serverListState.$inferInsert;
 
-async function upsertState(db: DbOrTx, u: StateUpsert): Promise<void> {
-	await db
-		.insert(serverListState)
-		.values(u)
-		.onConflictDoUpdate({
-			target: [serverListState.serverId, serverListState.kind, serverListState.steamId],
-			set: {
-				sourceListId: u.sourceListId,
-				state: u.state,
-				error: u.error,
-				attemptedAt: u.attemptedAt,
-				updatedAt: u.updatedAt
-			}
-		});
+/** One server's state rows, one per player and kind (the last given). */
+async function upsertStates(db: DbOrTx, rows: StateUpsert[]): Promise<void> {
+	const one = new Map(rows.map((u) => [`${u.kind}:${u.steamId}`, u]));
+	for (const some of chunks([...one.values()]))
+		await db
+			.insert(serverListState)
+			.values(some)
+			.onConflictDoUpdate({
+				target: [serverListState.serverId, serverListState.kind, serverListState.steamId],
+				set: {
+					sourceListId: sql`excluded.source_list_id`,
+					state: sql`excluded.state`,
+					error: sql`excluded.error`,
+					attemptedAt: sql`excluded.attempted_at`,
+					updatedAt: sql`excluded.updated_at`
+				}
+			});
 }
 
 // ---- bans, enforced by the panel -----------------------------------------------------------------

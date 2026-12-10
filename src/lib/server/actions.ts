@@ -5,10 +5,12 @@ import type { Capability } from '../capabilities';
 import { ApiError, int, str } from './http';
 import { gamePath } from './hostpolicy';
 import { classifyGameError, etagOf, GameError, parseJson, WardogsClient } from './rcon';
-import { fitsWhole, MAX_BODY_BYTES, writeConfig, type ConfigAnswer } from './config-edits';
+import { canEdit, fitsWhole, MAX_BODY_BYTES, writeConfig, type ConfigAnswer } from './config-edits';
 import { field, named, noteStrange } from './renamed';
 import { giveRate, takeRate } from './ratelimit';
 import { steamIdRefusal } from './steam';
+import { S_SESSION } from '../config-fields';
+import { QUEUE_KEY } from '../queue-doc';
 import { reservedFromText, reservedIntoText } from '../reserved-doc';
 import { experiencesOn, saneScores } from '../format';
 import { MAX_CHAT } from '../chat';
@@ -546,7 +548,8 @@ export const ACTIONS: Record<string, ActionDef> = {
 						routes.includes('GET /v1/chat') &&
 						routes.includes('GET /v1/chat/terms') &&
 						routes.includes('POST /v1/chat/terms'),
-					feed: routes.includes('GET /v1/feed')
+					feed: routes.includes('GET /v1/feed'),
+					queueTiers: canEdit(data, S_SESSION, QUEUE_KEY)
 				},
 				raw: capabilityFacts(data)
 			};

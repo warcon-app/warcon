@@ -322,7 +322,8 @@ describe.skipIf(!hasTestDb)('text Postgres refuses, from a caller or the game', 
 		await writeSnapshot(env, w.server.id, {
 			bans: [ban('76561198000000611'), ban('76561198000000612')],
 			reserved: [],
-			configured: []
+			configured: [],
+			queue: new Map()
 		});
 		await noteLocalEdit(env, w.server.id, 'ban', 'add', '76561198000000613', {
 			reason: `mirror ${NUL}`

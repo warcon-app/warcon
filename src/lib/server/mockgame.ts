@@ -15,7 +15,8 @@ import {
 	reservedIntoText,
 	reservedSlotsHeld
 } from '../reserved-doc';
-import { S_STATE } from '../config-fields';
+import { S_SESSION, S_STATE } from '../config-fields';
+import { MAX_QUEUE, parseQueueEntry, QUEUE_KEY, queueFromText } from '../queue-doc';
 import { WELCOME_KEYS, WELCOME_LINES_KEY, welcomeLinesFromText } from '../welcome-doc';
 import { scrambled } from './renamed';
 import { checkWelcome, refusedWelcome, WELCOME_LIMITS } from '../welcome-text';
@@ -816,15 +817,17 @@ const WELCOME_OVERRIDES = [
 function configSections(): typeof CONFIG_SECTIONS {
 	if (!liveBuild())
 		return CONFIG_SECTIONS.map((c) =>
-			c.section === S_STATE
-				? {
-						...c,
-						description:
-							'Team balance rules and the welcome message. The running match keeps its current values; the config values are read when a match starts.',
-						allowedKeys: [...c.allowedKeys, ...WELCOME_KEYS],
-						keyOverrides: WELCOME_OVERRIDES
-					}
-				: c
+			c.section === S_SESSION
+				? { ...c, allowedKeys: [...c.allowedKeys, QUEUE_KEY] }
+				: c.section === S_STATE
+					? {
+							...c,
+							description:
+								'Team balance rules and the welcome message. The running match keeps its current values; the config values are read when a match starts.',
+							allowedKeys: [...c.allowedKeys, ...WELCOME_KEYS],
+							keyOverrides: WELCOME_OVERRIDES
+						}
+					: c
 		);
 	const pin = (key: string, lockedBy: string, appliesWhen: string) => ({
 		key,
@@ -1166,6 +1169,7 @@ const LISTS = new Set([
 	'DefaultBannedPlayerIds',
 	'DefaultReservedPlayerIds',
 	'PlayerIdentityEntries',
+	QUEUE_KEY,
 	'RotationEntries',
 	'ServerWelcomeMessageLines'
 ]);
@@ -1198,7 +1202,8 @@ function describedSettings(s: State) {
 /**
  * PATCH /v1/config as the WARDOGS team's reference has it (2026-12-10; a live server's answer has not
  * been seen): each edit adds to a list, takes from one or sets a value, and the answer says what it
- * did. The whole request is refused at the first edit that cannot be made.
+ * did. The whole request is refused at the first edit that cannot be made. A queue priority goes by
+ * its SteamID: one added replaces the player's, and one is taken off by the id alone.
  */
 function editDocument(
 	s: State,
@@ -1233,12 +1238,20 @@ function editDocument(
 		if (!d.array) return fail(400, `${d.id} is not a list.`, 'not_an_array');
 		const had = getArray(parseIni(text), d.section, d.key, (v) => v);
 		const named = new Set(value as string[]);
-		const list =
-			ops[0] === 'add'
-				? [...had, ...[...named].filter((v) => !had.includes(v))]
-				: had.filter((v) => !named.has(v));
+		const queue = d.key === QUEUE_KEY;
+		if (queue && ops[0] === 'add' && [...named].some((v) => !parseQueueEntry(v)))
+			return fail(
+				422,
+				'A queue priority is (Tier=1,SteamId="76561198000000001").',
+				'validation_failed'
+			);
+		const idOf = (v: string) => (queue ? (parseQueueEntry(v)?.steamId ?? v) : v);
+		const there = new Set(had);
+		const fresh = ops[0] === 'add' ? [...named].filter((v) => !there.has(v)) : [];
+		const off = new Set(ops[0] === 'add' ? fresh.map(idOf) : named);
+		const list = [...had.filter((v) => !off.has(idOf(v))), ...fresh];
 		text = setArrayInText(text, d.section, d.key, list, (v) => v);
-		const changed = Math.abs(list.length - had.length);
+		const changed = ops[0] === 'add' ? fresh.length : had.length - list.length;
 		done.push(
 			ops[0] === 'add'
 				? { setting: d.id, added: changed, alreadyListed: named.size - changed }
@@ -1722,6 +1735,8 @@ export function mockHandle(
 				412
 			);
 		}
+		if (!liveBuild() && queueFromText(text).size > MAX_QUEUE)
+			return fail(422, `At most ${MAX_QUEUE} queue priorities.`, 'validation_failed');
 		// Season 3: a welcome popup with a line over a limit, or a tag the popup would not keep, is
 		// refused with the line named (the WARDOGS team's notes; the answer's shape is the one the
 		// official console's demo gives its other refusal, and has not been seen from a live server).

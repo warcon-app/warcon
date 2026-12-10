@@ -1,0 +1,503 @@
+// Queue priority: a reserved-slot group that gives its players a tier of the join queue in place of
+// a slot. What reaches a server's config document and what stays off it, who is left alone, what a
+// build without tiers does, and who sees whom in the server's list.
+import { afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { join } from 'node:path';
+import { and, eq, isNull } from 'drizzle-orm';
+import type { Env } from '$lib/server/env';
+import { getOrg, getServer, type SessionUser } from '$lib/server/access';
+import { readConfig } from '$lib/server/actions';
+import { writeConfig } from '$lib/server/config-edits';
+import { encryptSecret } from '$lib/server/crypto';
+import {
+	auditLog,
+	listEntries,
+	lists,
+	playerSessions,
+	serverListState,
+	serverListSync,
+	serverQueueTiers,
+	servers
+} from '$lib/server/db/schema';
+import { newId } from '$lib/server/http';
+import { ensureServerLists, importCandidates, listOf } from '$lib/server/lists';
+import {
+	expireEntries,
+	liveObserved,
+	reconcileServer,
+	writeSnapshot
+} from '$lib/server/lists-sync';
+import { WardogsClient } from '$lib/server/rcon';
+import { MAX_QUEUE, queueFromText, queueIntoText, type Tier } from '$lib/queue-doc';
+import { reservedFromText } from '$lib/reserved-doc';
+import type { ListEntryView, ServerQueueView, SlotGroupView } from '$lib/types';
+import { hasTestDb, testEnv } from './db';
+import { callApi, stubGateway, type CallInput } from './call';
+import { seedWorld, type World } from './world';
+
+const ROUTES = join(import.meta.dir, '..', 'routes');
+const A = '76561198000000801';
+const B = '76561198000000802';
+const C = '76561198000000803';
+const many = (n: number, from = 0) =>
+	Array.from({ length: n }, (_, i) => String(76561198400000000n + BigInt(from + i)));
+
+describe.skipIf(!hasTestDb)('queue priority', () => {
+	let env: Env;
+	beforeAll(async () => {
+		env = await testEnv();
+		stubGateway();
+	});
+	afterEach(() => {
+		delete process.env.MOCK_LIVE_BUILD;
+	});
+
+	const api = async (
+		who: SessionUser | null,
+		method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+		path: string,
+		input: CallInput = {}
+	) => {
+		const mod = await import(join(ROUTES, 'api', path, '+server.ts'));
+		return callApi(mod[method], who, { method, ...input });
+	};
+
+	/** A fresh org whose server, the one its members have roles on, is a demo game of its own. */
+	async function setup() {
+		const w: World = await seedWorld(env);
+		const orgList = await listOf(env, w.org.id, 'reserve');
+		const id = w.server.id;
+		await env.db
+			.update(servers)
+			.set({ host: 'demo', port: 1, passwordEnc: encryptSecret(env, 'demo') })
+			.where(eq(servers.id, id));
+		await ensureServerLists(env.db, id, w.org.id);
+		const server = (await getServer(env, id))!;
+		const client = await WardogsClient.forServer(env, server);
+		const org = { id: w.org.id };
+		const text = async () => (await readConfig(client)).text;
+		const queue = async () => queueFromText(await text());
+		return {
+			w,
+			id,
+			client,
+			orgList,
+			text,
+			/** the tier the server's document has a player in */
+			tierOf: async (steamId: string) => (await queue()).get(steamId) ?? null,
+			queue,
+			slots: async () => reservedFromText(await text()),
+			/** given a tier there by another tool */
+			outside: async (...entries: [string, Tier][]) => {
+				const doc = await readConfig(client);
+				const r = await writeConfig(client, doc, queueIntoText(doc.text, new Map(entries)));
+				expect(r.status).toBe(200);
+			},
+			sync: async () =>
+				reconcileServer(env, (await getServer(env, id))!, (await getOrg(env, w.org.id))!, {
+					reason: 'api',
+					waitMs: 0,
+					lane: 'held',
+					client
+				}),
+			/** what the worker does every five minutes */
+			look: async () => writeSnapshot(env, id, await liveObserved(client)),
+			group: async (name: string, body: Record<string, unknown> = {}, on = true) => {
+				const r = await api(w.users.owner, 'POST', 'orgs/[id]/slot-groups', {
+					params: org,
+					body: { name, servers: [id], ...body }
+				});
+				expect(r.status).toBe(201);
+				const { group } = r.body as { group: SlotGroupView };
+				const params = { id: w.org.id, groupId: group.id };
+				const call = async (
+					method: 'PUT' | 'PATCH' | 'POST' | 'DELETE',
+					path: string,
+					input: CallInput = {}
+				) => {
+					const res = await api(w.users.owner, method, `orgs/[id]/slot-groups/[groupId]${path}`, {
+						params,
+						...input
+					});
+					expect(res.status).toBeLessThan(300);
+					return res.body as { group: SlotGroupView };
+				};
+				const it = {
+					...group,
+					change: (b: Record<string, unknown>) => call('PATCH', '', { body: b }),
+					switch: (v: boolean) => call('PUT', '/switch', { body: { on: v } }),
+					add: (steamId: string, b: Record<string, unknown> = {}) =>
+						call('POST', '/entries', { body: { steamId, ...b } }),
+					fill: (steamIds: string[]) =>
+						env.db.insert(listEntries).values(
+							steamIds.map((steamId) => ({
+								id: newId(),
+								listId: group.id,
+								steamId,
+								addedByName: 'owner'
+							}))
+						),
+					archive: () => call('DELETE', ''),
+					/** where a player stands on the server, as the group's page says it */
+					standing: async (steamId: string) => {
+						const res = await api(w.users.owner, 'GET', 'orgs/[id]/slot-groups/[groupId]/entries', {
+							params
+						});
+						const { entries } = res.body as { entries: ListEntryView[] };
+						const s = entries.find((e) => e.steamId === steamId)?.servers[0];
+						return s ? [s.state, s.error] : null;
+					}
+				};
+				if (on) await it.switch(true);
+				return it;
+			}
+		};
+	}
+
+	test('a group that gives a tier puts its players in it, and gives nobody a slot', async () => {
+		const t = await setup();
+		const before = await t.slots();
+		const vip = await t.group('VIP', { tier: 2 });
+		expect(vip.tier).toBe(2);
+		await vip.add(A);
+		expect(await vip.standing(A)).toEqual(['pending', '']);
+
+		expect(await t.sync()).toMatchObject({ ok: true, added: 1, removed: 0, failed: 0, error: '' });
+		expect(await t.tierOf(A)).toBe(2);
+		expect(await t.slots()).toEqual(before);
+		expect(await vip.standing(A)).toEqual(['applied', '']);
+		expect(
+			await env.db.select().from(serverQueueTiers).where(eq(serverQueueTiers.serverId, t.id))
+		).toEqual([{ serverId: t.id, steamId: A, tier: 2 }]);
+		// and then there is nothing left to do
+		expect(await t.sync()).toMatchObject({ ok: true, added: 0, removed: 0, failed: 0 });
+		const rows = await env.db
+			.select({ action: auditLog.action, message: auditLog.message, detail: auditLog.detail })
+			.from(auditLog)
+			.where(eq(auditLog.orgId, t.w.org.id));
+		expect(rows.find((r) => r.action === 'list.add')?.message).toContain(
+			'Queue priority tier 2 in VIP'
+		);
+		expect(rows.find((r) => r.action === 'lists.sync')?.detail).toMatchObject({
+			added: [`queue:${A}`]
+		});
+	});
+
+	test('what a group gives can change: one sync takes the one off and puts the other on', async () => {
+		const t = await setup();
+		const g = await t.group('Event');
+		expect(g.tier).toBeNull();
+		await g.add(A);
+		await t.sync();
+		expect([(await t.slots()).includes(A), await t.tierOf(A)]).toEqual([true, null]);
+
+		expect((await g.change({ tier: 4 })).group.tier).toBe(4);
+		expect(await t.sync()).toMatchObject({ ok: true, added: 1, removed: 1 });
+		expect([(await t.slots()).includes(A), await t.tierOf(A)]).toEqual([false, 4]);
+
+		await g.change({ tier: 1 });
+		expect(await g.standing(A)).toEqual(['pending', '']);
+		await t.sync();
+		expect(await t.tierOf(A)).toBe(1);
+
+		// a rename leaves it alone; null is a slot again
+		expect((await g.change({ name: 'Event 2' })).group.tier).toBe(1);
+		await g.change({ tier: null });
+		await t.sync();
+		expect([(await t.slots()).includes(A), await t.tierOf(A)]).toEqual([true, null]);
+		const kinds = await env.db
+			.select({ kind: serverListState.kind })
+			.from(serverListState)
+			.where(eq(serverListState.serverId, t.id));
+		expect(kinds).toEqual([{ kind: 'reserve' }]);
+	});
+
+	test('in two groups the better tier counts, and the other is there when it ends', async () => {
+		const t = await setup();
+		const gold = await t.group('Gold', { tier: 1 });
+		const silver = await t.group('Silver', { tier: 3 });
+		await gold.add(A);
+		await silver.add(A);
+		await t.sync();
+		expect(await t.tierOf(A)).toBe(1);
+		// in the better tier, the lesser one is as good as given
+		expect([await gold.standing(A), await silver.standing(A)]).toEqual([
+			['applied', ''],
+			['applied', '']
+		]);
+		await gold.switch(false);
+		await t.sync();
+		expect(await t.tierOf(A)).toBe(3);
+		await silver.archive();
+		await t.sync();
+		expect(await t.tierOf(A)).toBeNull();
+	});
+
+	test('a slot and a tier are both kept, and an entry that runs out takes its tier along', async () => {
+		const t = await setup();
+		await env.db
+			.insert(listEntries)
+			.values({ id: newId(), listId: t.orgList.id, steamId: A, addedByName: 'owner' });
+		const g = await t.group('Supporters', { tier: 2 });
+		await g.add(A);
+		await t.sync();
+		expect([(await t.slots()).includes(A), await t.tierOf(A)]).toEqual([true, 2]);
+
+		await env.db
+			.update(listEntries)
+			.set({ expiresAt: new Date(Date.now() - 1000) })
+			.where(eq(listEntries.listId, g.id));
+		await t.sync();
+		expect([(await t.slots()).includes(A), await t.tierOf(A)]).toEqual([true, null]);
+		await expireEntries(env);
+		const [row] = await env.db
+			.select({ message: auditLog.message })
+			.from(auditLog)
+			.where(and(eq(auditLog.orgId, t.w.org.id), eq(auditLog.action, 'list.expire')));
+		expect(row.message).toStartWith('1 queue priority expired in ');
+	});
+
+	test('a player given a tier outside the panel keeps it, whatever a group gives them', async () => {
+		const t = await setup();
+		await t.outside([A, 5], [C, 1]);
+		await t.look();
+		const g = await t.group('VIP', { tier: 1 });
+		await g.add(A);
+		await g.add(B);
+		await t.sync();
+		expect([await t.tierOf(A), await t.tierOf(B), await t.tierOf(C)]).toEqual([5, 1, 1]);
+		expect(await g.standing(A)).toEqual(['local', 'tier 5 there']);
+		await g.switch(false);
+		await t.sync();
+		expect([await t.tierOf(A), await t.tierOf(B), await t.tierOf(C)]).toEqual([5, null, 1]);
+	});
+
+	test('one the panel gave is put right when another tool moves them', async () => {
+		const t = await setup();
+		const g = await t.group('VIP', { tier: 1 });
+		await g.add(A);
+		await t.sync();
+		await t.outside([A, 5]);
+		await t.look();
+		expect(await g.standing(A)).toEqual(['pending', '']);
+		await t.sync();
+		expect(await t.tierOf(A)).toBe(1);
+	});
+
+	test('a build before 0.3.3 waits and says why; slots go on as ever, and tiers once it updates', async () => {
+		process.env.MOCK_LIVE_BUILD = 'true';
+		const t = await setup();
+		const g = await t.group('VIP', { tier: 1 });
+		await g.add(A);
+		await env.db
+			.insert(listEntries)
+			.values({ id: newId(), listId: t.orgList.id, steamId: B, addedByName: 'owner' });
+		const why = "Queue priority needs game 0.3.3; this server's build is older.";
+		const r = await t.sync();
+		expect(r).toMatchObject({ ok: true, added: 1, failed: 0, error: why });
+		expect(await t.slots()).toContain(B);
+		expect(await t.text()).not.toContain('QueuePlayerPriorities');
+		expect(await g.standing(A)).toEqual(['pending', '']);
+		const lastError = async () =>
+			(
+				await env.db
+					.select({ lastError: serverListSync.lastError })
+					.from(serverListSync)
+					.where(eq(serverListSync.serverId, t.id))
+			)[0].lastError;
+		expect(await lastError()).toBe(why);
+
+		delete process.env.MOCK_LIVE_BUILD;
+		expect(await t.sync()).toMatchObject({ ok: true, added: 1, error: '' });
+		expect(await t.tierOf(A)).toBe(1);
+		expect(await lastError()).toBe('');
+	});
+
+	test('far more players than the file has room for, and the slots still go in after them', async () => {
+		const t = await setup();
+		const g = await t.group('Everyone', { tier: 5 });
+		const all = many(3000);
+		await g.fill(all);
+		expect(await t.sync()).toMatchObject({ ok: true, added: 3000, failed: 0 });
+		expect((await t.queue()).size).toBe(3000);
+		expect(Buffer.byteLength(await t.text())).toBeGreaterThan(65_536);
+
+		await env.db
+			.insert(listEntries)
+			.values({ id: newId(), listId: t.orgList.id, steamId: A, addedByName: 'owner' });
+		await env.db
+			.update(listEntries)
+			.set({ removedAt: new Date() })
+			.where(and(eq(listEntries.listId, g.id), eq(listEntries.steamId, all[7])));
+		await g.change({ tier: 4 });
+		expect(await t.sync()).toMatchObject({ ok: true, added: 3000, removed: 1, failed: 0 });
+		expect(await t.slots()).toContain(A);
+		const queue = await t.queue();
+		expect([queue.size, queue.has(all[7]), new Set(queue.values())]).toEqual([
+			2999,
+			false,
+			new Set<Tier>([4])
+		]);
+		const copy = await env.db
+			.select()
+			.from(serverQueueTiers)
+			.where(eq(serverQueueTiers.serverId, t.id));
+		expect(copy).toHaveLength(2999);
+	});
+
+	test('past what the game takes the better tiers go in, and the rest say so', async () => {
+		const t = await setup();
+		await t.outside(...many(MAX_QUEUE - 1).map((x) => [x, 2] as [string, Tier]));
+		await t.look();
+		const low = await t.group('Low', { tier: 4 });
+		const top = await t.group('Top', { tier: 1 });
+		await low.add(A);
+		await top.add(B);
+		expect(await t.sync()).toMatchObject({ ok: true, added: 1, failed: 1 });
+		expect([await t.tierOf(A), await t.tierOf(B)]).toEqual([null, 1]);
+		expect(await low.standing(A)).toEqual([
+			'failed',
+			'Could not add: The server has 10,000 queue priorities, the most the game takes.'
+		]);
+	});
+
+	test('a server that refuses a tier still takes its slots', async () => {
+		const t = await setup();
+		const g = await t.group('VIP', { tier: 1 });
+		await g.add(A);
+		await env.db
+			.insert(listEntries)
+			.values({ id: newId(), listId: t.orgList.id, steamId: B, addedByName: 'owner' });
+		const send = t.client.configCall.bind(t.client);
+		t.client.configCall = async (method, path, text, ...rest) =>
+			text.includes(A)
+				? {
+						status: 422,
+						body: { ok: false, error: { code: 'validation_failed', message: 'Password=hunter2' } },
+						etag: ''
+					}
+				: send(method, path, text, ...rest);
+		expect(await t.sync()).toMatchObject({ ok: true, added: 1, failed: 1 });
+		expect(await t.slots()).toContain(B);
+		expect(await g.standing(A)).toEqual([
+			'failed',
+			'Could not add: Refused by the server (422, validation_failed).'
+		]);
+	});
+
+	test('the tier is checked, and only a group has one', async () => {
+		const t = await setup();
+		const make = (tier: unknown) =>
+			api(t.w.users.owner, 'POST', 'orgs/[id]/slot-groups', {
+				params: { id: t.w.org.id },
+				body: { name: `T ${JSON.stringify(tier)}`.slice(0, 40), tier }
+			});
+		for (const bad of [0, 6, -1, 1.5, 'gold', true, [1], { tier: 1 }]) {
+			const r = await make(bad);
+			expect([bad, r.status]).toEqual([bad, 400]);
+		}
+		for (const [given, kept] of [
+			[5, 5],
+			['3', 3],
+			[null, null]
+		] as const)
+			expect((((await make(given)).body as any).group as SlotGroupView).tier).toBe(kept);
+		const bare = await api(t.w.users.owner, 'PATCH', 'orgs/[id]/slot-groups/[groupId]', {
+			params: { id: t.w.org.id, groupId: (await t.group('Bare')).id },
+			body: {}
+		});
+		expect(bare.status).toBe(400);
+		const refused = await env.db
+			.update(lists)
+			.set({ tier: 1 })
+			.where(eq(lists.id, t.orgList.id))
+			.then(
+				() => null,
+				(err) => err
+			);
+		expect(refused).not.toBeNull();
+	});
+
+	test('a player in such a group may still have a slot of theirs adopted', async () => {
+		const t = await setup();
+		const g = await t.group('VIP', { tier: 1 });
+		await t.look();
+		const [held] = await t.slots();
+		await g.add(held);
+		const offered = await importCandidates(env, (await getOrg(env, t.w.org.id))!);
+		expect(offered.map((c) => [c.kind, c.steamId])).toContainEqual(['reserve', held]);
+	});
+
+	test('the server’s list: best first, a page at a time, found by SteamID or name', async () => {
+		const t = await setup();
+		await t.outside([C, 5]);
+		await t.look();
+		const gold = await t.group('Gold', { tier: 1 });
+		const silver = await t.group('Silver', { tier: 3 });
+		const until = new Date(Date.now() + 86400_000).toISOString();
+		await gold.add(B, { expiresAt: until, reason: 'a note for staff' });
+		await silver.fill(many(150));
+		await t.sync();
+		await silver.add(A);
+		await env.db.insert(playerSessions).values({
+			serverId: t.id,
+			steamId: A,
+			name: 'Willowisp',
+			joinedAt: new Date(),
+			lastSeen: new Date()
+		});
+		const read = async (who: SessionUser | null, query = '') => {
+			const r = await api(who, 'GET', 'servers/[id]/lists/queue', { params: { id: t.id }, query });
+			return { status: r.status, view: r.body as ServerQueueView, text: JSON.stringify(r.body) };
+		};
+		const { view } = await read(t.w.users.owner);
+		expect([view.counts, view.total, view.entries.length]).toEqual([[1, 0, 151, 0, 1], 153, 100]);
+		expect(view.entries[0]).toEqual({
+			steamId: B,
+			name: null,
+			tier: 1,
+			state: 'applied',
+			group: 'Gold',
+			expiresAt: until
+		});
+		expect(view.entries[1]).toMatchObject({
+			steamId: A,
+			name: 'Willowisp',
+			tier: 3,
+			state: 'pending',
+			group: 'Silver'
+		});
+		const rest = (await read(t.w.users.owner, 'offset=100&limit=500')).view;
+		expect(rest.entries).toHaveLength(53);
+		expect(rest.entries.at(-1)).toEqual({
+			steamId: C,
+			name: null,
+			tier: 5,
+			state: 'local',
+			group: null,
+			expiresAt: null
+		});
+		for (const q of ['willow', A.slice(-6)]) {
+			const found = (await read(t.w.users.owner, `q=${q}`)).view;
+			expect([q, found.total, found.entries.map((e) => e.steamId)]).toEqual([q, 1, [A]]);
+			expect(found.counts).toEqual(view.counts);
+		}
+		expect((await read(t.w.users.owner, 'limit=9999')).view.entries).toHaveLength(153);
+
+		// who has a tier is View; which group it is from is for those who manage slots
+		const viewer = await read(t.w.users.viewer);
+		expect(viewer.status).toBe(200);
+		expect(viewer.view.entries[0]).toMatchObject({ steamId: B, tier: 1, group: null });
+		for (const told of ['Gold', 'Silver', 'a note for staff'])
+			expect(viewer.text).not.toContain(told);
+		expect((await read(t.w.users.admin)).view.entries[0].group).toBe('Gold');
+		expect((await read(t.w.users.outsider)).status).toBe(404);
+		expect((await read(null)).status).toBe(401);
+		expect(
+			await env.db
+				.select({ id: listEntries.id })
+				.from(listEntries)
+				.where(and(eq(listEntries.steamId, A), isNull(listEntries.removedAt)))
+		).not.toEqual([]);
+	});
+});

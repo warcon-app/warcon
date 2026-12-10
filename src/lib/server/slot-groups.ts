@@ -2,8 +2,9 @@
 // window set by hand or ahead of time, on every server or chosen ones. A group is a row of `lists`
 // (an org list that is not the default), so its entries, their history and the sync work as for
 // any list; this module owns what is a group's own: its name, its window, its servers and its
-// archive. Whether a group is on is isListOn / listOnAt and nothing else, judged by each server's
-// sync every minute, so nothing is written when a window opens or closes.
+// archive, and what it gives its players: a reserved slot, or a tier of the join queue. Whether a
+// group is on is isListOn / listOnAt and nothing else, judged by each server's sync every minute, so
+// nothing is written when a window opens or closes.
 //
 // Every function here takes a group already found with groupOf, under the org the caller was
 // checked against: a group of another org, the default list, a server's own list, a ban list or an
@@ -28,6 +29,7 @@ import {
 import { isListOn } from './lists-plan';
 import { requireSteamId } from './steam';
 import { gateway } from './gateway';
+import { isTier, type Tier } from '$lib/queue-doc';
 import type { ListEntryView, ListSyncSummary, SlotGroupView } from '$lib/types';
 
 const NAME_MAX = 40;
@@ -44,6 +46,22 @@ function groupName(v: unknown): string {
 	if (!name) throw new ApiError(400, 'Give the group a name.');
 	return name;
 }
+
+/** `tier`: what the group gives. 1 to 5, a place in the join queue; null or left out, a reserved slot. */
+function groupTier(v: unknown): Tier | null {
+	if (v === undefined || v === null || v === '') return null;
+	const tier = typeof v === 'string' ? Number(v) : v;
+	if (!isTier(tier))
+		throw new ApiError(
+			400,
+			'tier must be 1 to 5 (1 is let in first), or null for a reserved slot.'
+		);
+	return tier;
+}
+
+/** What a group gives, as the trail words it. */
+const given = (tier: number | null): string =>
+	tier === null ? 'Reserved slot' : `Queue priority tier ${tier}`;
 
 /**
  * One of the org's groups, by id. Anything else under that id (another org's group, the default
@@ -159,6 +177,7 @@ export async function createGroup(
 	body: Record<string, unknown>
 ): Promise<{ group: SlotGroupView }> {
 	const name = groupName(body.name);
+	const tier = groupTier(body.tier);
 	const id = newId();
 	const now = new Date();
 	const choice = await env.db.transaction(async (tx) => {
@@ -173,6 +192,7 @@ export async function createGroup(
 			isDefault: false,
 			onUntil: now,
 			everyServer: choice.every,
+			tier,
 			createdBy: actor.id,
 			createdAt: now,
 			updatedAt: now
@@ -187,18 +207,24 @@ export async function createGroup(
 		action: 'list.group.create',
 		target: name,
 		outcome: 'ok',
-		message: `Reserved-slot group ${name} made in ${org.name}`,
+		message:
+			`Reserved-slot group ${name} made in ${org.name}` +
+			(tier === null ? '' : `, giving queue priority tier ${tier}`),
 		detail: {
 			orgId: org.id,
 			groupId: id,
 			group: name,
+			tier,
 			servers: choice.every ? 'every' : choice.ids
 		}
 	});
 	return { group: await viewOf(env, org, id) };
 }
 
-/** Renames a group or changes its servers; a change of servers takes effect on them at once. */
+/**
+ * Renames a group, or changes its servers or what it gives; a change of either of those takes effect
+ * on the servers at once.
+ */
 export async function updateGroup(
 	env: Env,
 	req: Request,
@@ -208,8 +234,9 @@ export async function updateGroup(
 	body: Record<string, unknown>
 ): Promise<{ group: SlotGroupView; sync: ListSyncSummary }> {
 	const name = body.name !== undefined ? groupName(body.name) : null;
-	if (name === null && body.servers === undefined)
-		throw new ApiError(400, 'Nothing to change: send name, servers or both.');
+	const tier = body.tier !== undefined ? groupTier(body.tier) : group.tier;
+	if (name === null && body.servers === undefined && body.tier === undefined)
+		throw new ApiError(400, 'Nothing to change: send name, servers or tier.');
 	const c = await env.db.transaction(async (tx) => {
 		await lockOrg(tx, org.id);
 		if (name !== null) await assertNameFree(tx, org.id, name, group.id);
@@ -220,6 +247,7 @@ export async function updateGroup(
 				.set({
 					...(name !== null ? { name } : {}),
 					...(choice ? { everyServer: choice.every } : {}),
+					...(body.tier !== undefined ? { tier } : {}),
 					updatedAt: new Date()
 				})
 				.where(and(eq(lists.id, group.id), isNull(lists.archivedAt)))
@@ -238,17 +266,22 @@ export async function updateGroup(
 		message:
 			`Reserved-slot group ${group.name}` +
 			(name !== null && name !== group.name ? ` renamed ${name}` : '') +
-			(c ? ` given to ${c.every ? 'every server' : `${c.ids.length} server(s)`}` : ''),
+			(c ? ` given to ${c.every ? 'every server' : `${c.ids.length} server(s)`}` : '') +
+			(tier !== group.tier
+				? ` now gives ${tier === null ? 'a reserved slot' : `queue priority tier ${tier}`}`
+				: ''),
 		detail: {
 			orgId: org.id,
 			groupId: group.id,
 			group: name ?? group.name,
-			...(c ? { servers: c.every ? 'every' : c.ids } : {})
+			...(c ? { servers: c.every ? 'every' : c.ids } : {}),
+			...(tier !== group.tier ? { tier, was: group.tier } : {})
 		}
 	});
-	// a group that is on reaches other servers now; a rename changes nothing on a server
+	// a group that is on reaches other servers now, or gives its players something else; a rename
+	// changes nothing on a server
 	const sync =
-		c && isListOn(group, new Date())
+		(c || tier !== group.tier) && isListOn(group, new Date())
 			? await gateway().syncOrg(env, org)
 			: ({ servers: [] } as ListSyncSummary);
 	return { group: await viewOf(env, org, group.id), sync };
@@ -412,7 +445,7 @@ export async function addGroupEntry(
 		target: steamId,
 		outcome: 'ok',
 		message:
-			`Reserved slot in ${group.name} across ${org.name}` +
+			`${given(group.tier)} in ${group.name} across ${org.name}` +
 			(reason ? `: ${reason}` : '') +
 			(expiresAt ? ` (until ${expiresAt.toISOString()})` : ''),
 		detail: {
@@ -465,7 +498,7 @@ export async function removeGroupEntry(
 		action: 'list.remove',
 		target: steamId,
 		outcome: 'ok',
-		message: `Reserved slot in ${group.name} withdrawn across ${org.name}`,
+		message: `${given(group.tier)} in ${group.name} withdrawn across ${org.name}`,
 		detail: {
 			orgId: org.id,
 			org: org.name,
@@ -520,7 +553,7 @@ export async function updateGroupEntry(
 		target: steamId,
 		outcome: 'ok',
 		message:
-			`Reserved slot in ${group.name} changed across ${org.name}` +
+			`${given(group.tier)} in ${group.name} changed across ${org.name}` +
 			('expiresAt' in set
 				? set.expiresAt
 					? ` (until ${set.expiresAt.toISOString()})`

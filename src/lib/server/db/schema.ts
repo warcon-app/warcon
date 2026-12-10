@@ -15,6 +15,7 @@ import {
 	pgTable,
 	primaryKey,
 	real,
+	smallint,
 	text,
 	timestamp,
 	uniqueIndex
@@ -1158,6 +1159,8 @@ export const lists = pgTable(
 		onUntil: ts('on_until'),
 		/** a group: every server of the org, now and later; else the servers in server_lists */
 		everyServer: boolean('every_server').notNull().default(true),
+		/** a group: the tier of the join queue it gives its players (1 is let in first); null: a reserved slot */
+		tier: smallint('tier'),
 		/** a group taken away: off for good, its entries and servers kept for the history */
 		archivedAt: ts('archived_at'),
 		/** reserved for sharing between orgs; unused for now */
@@ -1181,11 +1184,12 @@ export const lists = pgTable(
 			'lists_group_kind',
 			sql`${t.serverId} is not null or ${t.isDefault} or ${t.kind} = 'reserve'`
 		),
-		// only a group has a window, a choice of servers or an archive date
+		// only a group has a window, a choice of servers, a tier or an archive date
 		check(
 			'lists_group_shape',
-			sql`(${t.serverId} is null and not ${t.isDefault}) or (${t.onFrom} is null and ${t.onUntil} is null and ${t.everyServer} and ${t.archivedAt} is null)`
+			sql`(${t.serverId} is null and not ${t.isDefault}) or (${t.onFrom} is null and ${t.onUntil} is null and ${t.everyServer} and ${t.tier} is null and ${t.archivedAt} is null)`
 		),
+		check('lists_tier', sql`${t.tier} between 1 and 5`),
 		check(
 			'lists_window',
 			sql`${t.onFrom} is null or ${t.onUntil} is null or ${t.onFrom} < ${t.onUntil}`
@@ -1265,8 +1269,26 @@ export const serverReserved = pgTable(
 );
 
 /**
- * What Warcon itself put on a server, and from which list. Entries on the server with no row here
- * are "local" (added outside the panel) and are never removed by the sync.
+ * The worker's copy of each game server's queue priorities: who has which tier of its join queue
+ * (QueuePlayerPriorities in the config document, which the game takes up at once). A row is written
+ * when it changes, not at every look: a server takes up to 10,000.
+ */
+export const serverQueueTiers = pgTable(
+	'server_queue_tiers',
+	{
+		serverId: text('server_id')
+			.notNull()
+			.references(() => servers.id, { onDelete: 'cascade' }),
+		steamId: text('steam_id').notNull(),
+		tier: smallint('tier').notNull()
+	},
+	(t) => [primaryKey({ columns: [t.serverId, t.steamId] })]
+);
+
+/**
+ * What Warcon itself put on a server, and from which list: a reserved slot, or a tier of the join
+ * queue (`queue`), and a player may have both. Entries on the server with no row here are "local"
+ * (added outside the panel) and are never removed by the sync.
  */
 export const serverListState = pgTable(
 	'server_list_state',
@@ -1274,7 +1296,7 @@ export const serverListState = pgTable(
 		serverId: text('server_id')
 			.notNull()
 			.references(() => servers.id, { onDelete: 'cascade' }),
-		kind: text('kind', { enum: ['ban', 'reserve'] }).notNull(),
+		kind: text('kind', { enum: ['ban', 'reserve', 'queue'] }).notNull(),
 		steamId: text('steam_id').notNull(),
 		sourceListId: text('source_list_id').references(() => lists.id, { onDelete: 'set null' }),
 		state: text('state', { enum: ['applied', 'failed'] }).notNull(),
