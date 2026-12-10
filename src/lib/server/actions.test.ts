@@ -257,6 +257,40 @@ test('raw does not serve the capabilities document, which lists the settings, ho
 	expect(calls).toEqual([]);
 });
 
+// 0.3.3's PATCH /v1/config names the setting in one field and gives its value in another, so no key
+// says that the value is a password. raw refuses the route, and the trail keeps refusals too.
+test('the trail keeps the fingerprint of a raw body that edits the config, never its values', () => {
+	const audit = ACTIONS.raw.audit!;
+	const edits = {
+		edits: [
+			{ setting: 'WDRCONSettings.Password', set: 'hunter2' },
+			{ setting: 'WDRCONSettings.EventFeedEndpoints', add: ['(Url="u",Token="wkf_live")'] }
+		]
+	};
+	for (const p of [
+		{ method: 'PATCH', path: '/v1/config', body: edits },
+		{ method: 'patch', path: '/v1/%63onfig', body: edits },
+		{ method: 'PUT', path: '/v1/config', body: { text: 'Password=hunter2 wkf_live' } },
+		{ method: 'POST', path: '/v1/settings', body: { setting: 'x', set: 'hunter2 wkf_live' } }
+	]) {
+		const kept = JSON.stringify(audit(p));
+		expect(kept).not.toContain('hunter2');
+		expect(kept).not.toContain('wkf_live');
+		expect(audit(p)).toMatchObject({
+			method: p.method.toUpperCase(),
+			body: { length: expect.any(Number), sha256: expect.stringMatching(/^[0-9a-f]{64}$/) }
+		});
+	}
+	// any other body stays as it was sent: what was done is what the trail is for
+	const said = { message: 'Restart in 5 minutes' };
+	expect(audit({ method: 'POST', path: '/v1/broadcast', body: said })).toEqual({
+		method: 'POST',
+		path: '/v1/broadcast',
+		body: said
+	});
+	expect((audit({ method: 'GET', path: '/v1/status' }) as any).body).toBeUndefined();
+});
+
 // Since 0.3.3 (2026-12-10) the game has no list of game modes per map: the route answers 404 "No
 // such endpoint.", and every map picker stood empty. The official console falls back to the whole
 // list, less the modes named for other maps, and takes a missing list of control zones as none.
@@ -341,6 +375,8 @@ function reservedClient(opts: {
 	route: boolean;
 	/** 0.3.3 on: the route is there and takes a list (`playerIds`), with `/remove` beside it */
 	lists?: boolean;
+	/** the build lists the route, whatever it answers (as `route` says unless given) */
+	listed?: boolean;
 	text: string;
 	writable?: boolean;
 	conflicts?: number;
@@ -360,7 +396,7 @@ function reservedClient(opts: {
 					config: { writable: opts.writable ?? true },
 					routes: [
 						...LIVE_ROUTES,
-						...(opts.route || opts.lists
+						...((opts.listed ?? opts.route) || opts.lists
 							? ['POST /v1/reserved-slots', 'DELETE /v1/reserved-slots/{steamId}']
 							: []),
 						...(opts.lists ? ['POST /v1/reserved-slots/remove', 'PATCH /v1/config'] : [])
@@ -451,11 +487,13 @@ test('a build whose reserved-slot route takes a list gets its slots through the 
 test('reservedAdd falls back to the document on no_route and writes only that key', async () => {
 	const f = reservedClient({
 		route: false,
+		listed: true,
 		text: `${SESSION}\r\nServerName=x\r\nMaxReservedSlots=5\r\n!DefaultReservedPlayerIds=ClearArray\r\n.DefaultReservedPlayerIds=76561198000000001\r\n`
 	});
 	const r: any = await ACTIONS.reservedAdd.run(f.client, { steamId: ID });
 	expect(f.calls).toEqual([
 		'GET /v1/capabilities',
+		'POST /v1/reserved-slots',
 		'GET /v1/config',
 		'PUT /v1/config r1',
 		'GET /v1/reserved-slots'

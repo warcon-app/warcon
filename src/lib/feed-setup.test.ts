@@ -21,9 +21,17 @@ describe('kill feed setup', () => {
 		expect(usesEventFeed([], true)).toBe(true);
 		// a build from before Season 2 serves no such report
 		expect(usesEventFeed([bare], false)).toBe(false);
-		// where the document does list them, its word is the one that counts
+		// where the document lists the RCON block's, its word is the one that counts
 		const listed = { ...bare, allowedKeys: ['bEnabled', 'Password', 'Port'] };
-		expect(usesEventFeed([bare, listed], true)).toBe(false);
+		expect(usesEventFeed([listed], true)).toBe(false);
+		// another section's keys say nothing about the RCON block's
+		const session = {
+			section: '/Script/WDGame.WDGameSession',
+			appliesWhen: 'applied',
+			allowedKeys: ['ServerName']
+		};
+		expect(usesEventFeed([session, bare], true)).toBe(true);
+		expect(usesEventFeed([session, bare], false)).toBe(false);
 		// and with no document read yet there is nothing to say
 		expect(usesEventFeed(null, true)).toBe(false);
 		expect(usesEventFeed(undefined, true)).toBe(false);

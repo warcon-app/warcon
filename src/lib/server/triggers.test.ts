@@ -685,6 +685,15 @@ describe('onTarget', () => {
 			false
 		);
 	});
+
+	// A live status names the map as players know it, the rule keeps the catalog's id: taken for two
+	// maps, an empty server was reset again every cooldown (26 times in a day, seen 2026-12-10).
+	test('a live server on the map is on it, by the name its status gives', () => {
+		const cfg = { map: 'Russia', experiences: ['Moscow_KOTH_01'] };
+		expect(onTarget(cfg, { map: 'Sabatulo', experiences: ['Moscow_KOTH_01'] })).toBe(true);
+		expect(onTarget(cfg, { map: 'Bakurani', experiences: ['Moscow_KOTH_01'] })).toBe(false);
+		expect(onTarget(cfg, { map: 'Sabatulo', experiences: ['KOTH_Hardcore'] })).toBe(false);
+	});
 });
 
 describe('restartNoticeStage', () => {

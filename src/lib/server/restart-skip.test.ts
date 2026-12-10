@@ -107,6 +107,15 @@ describe('which map is which', () => {
 		expect(isEntry(sel('Kavkazi', ['Bakurani_KOTH_01'], 'DayClear'), on)).toBe(false);
 		expect(isEntry(sel('Kavkazi', ['Bakurani_KOTH_02'], 'DayLateRain'), on)).toBe(false);
 		expect(isEntry(sel('Europe', ['Bakurani_KOTH_02'], 'DayClear'), on)).toBe(false);
+		// a live status names the map as players know it, the rotation by its id: taken for two maps,
+		// every first match after a restart was ended, though 0.3.3 starts servers on their rotation
+		const live = sel('Sabatulo', ['Moscow_KOTH_01', 'KOTH_LimitedGear'], 'DayClear');
+		expect(isEntry(sel('Russia', ['Moscow_KOTH_01', 'KOTH_LimitedGear'], 'DayClear'), live)).toBe(
+			true
+		);
+		expect(isEntry(sel('Europe', ['Moscow_KOTH_01', 'KOTH_LimitedGear'], 'DayClear'), live)).toBe(
+			false
+		);
 		// modes in any order
 		expect(
 			isEntry(

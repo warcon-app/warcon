@@ -17,6 +17,7 @@ import {
 	mapName,
 	modifierChoices,
 	modKey,
+	sameMap,
 	saneScores,
 	steamNameBeside,
 	takesLighting
@@ -64,6 +65,15 @@ test('mapId: the name players know and the catalog id are one map', () => {
 	expect(mapId('bakurani')).toBe('Kavkazi');
 	expect(mapId('SomeNewMap')).toBe('SomeNewMap');
 	expect(mapId('')).toBe('');
+});
+
+test('sameMap: the status’s name for a map and the rotation’s are one map', () => {
+	expect(sameMap('Sabatulo', 'Russia')).toBe(true);
+	expect(sameMap('kavkazi', 'Bakurani')).toBe(true);
+	expect(sameMap('Europe', 'Europe')).toBe(true);
+	expect(sameMap('Europe', 'Bakurani')).toBe(false);
+	expect(sameMap('SomeNewMap', 'somenewmap')).toBe(true);
+	expect(sameMap('', '')).toBe(false);
 });
 
 test('Sabatulo is the map the game calls Russia', () => {
@@ -244,13 +254,14 @@ describe('the game modes and modifiers of a map, from the server’s whole list'
 		]);
 	});
 
-	test('a list with no mode for the map is given whole, never without a game mode', () => {
-		expect(ids('Asia')).toEqual(ALL.map((e) => e.id));
+	test('a server that lists no mode for a known map offers none, not another map’s', () => {
+		// Sabatulo off the allow list: the picker says the server lists no game mode for it
 		expect(ids('Russia', [{ id: 'Madrid_KOTH_01' }, { id: 'KOTH_Hardcore' }])).toEqual([
-			'Madrid_KOTH_01',
 			'KOTH_Hardcore'
 		]);
 		expect(ids('Russia', [])).toEqual([]);
+		// of a map the panel does not know it cannot say which are another's: the list is given whole
+		expect(ids('Asia')).toEqual(ALL.map((e) => e.id));
 	});
 
 	test('a map named like one of Object’s own members is a map like any other', () => {

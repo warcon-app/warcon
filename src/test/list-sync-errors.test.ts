@@ -10,7 +10,8 @@ import {
 	listEntries,
 	serverBans,
 	serverListState,
-	serverListSync
+	serverListSync,
+	serverReserved
 } from '$lib/server/db/schema';
 import { newId } from '$lib/server/http';
 import { listOf } from '$lib/server/lists';
@@ -80,12 +81,12 @@ describe.skipIf(!hasTestDb)('list sync errors', () => {
 			.values({ id: newId(), listId: list.id, steamId: PLAYER, addedByName: 'owner' });
 	});
 
-	const sync = async (client: WardogsClient) => {
+	const sync = async (client: WardogsClient, features: Features | null = FEATURES) => {
 		const server = (await getServer(env, w.server.id))!;
 		const org = (await getOrg(env, w.org.id))!;
 		await env.db.delete(serverListState).where(eq(serverListState.serverId, server.id));
 		return reconcileServer(env, server, org, {
-			features: FEATURES,
+			features,
 			reason: 'poll',
 			waitMs: 0,
 			client,
@@ -148,5 +149,42 @@ describe.skipIf(!hasTestDb)('list sync errors', () => {
 			.where(eq(serverBans.serverId, w.server.id));
 		expect(rows).toEqual([{ steamId: BANNED }]);
 		expect((await stored()).lastError).toBe('');
+	});
+
+	// Taken for a build from before capabilities, a 0.3.3 server whose answer was late was sent slots
+	// the old way, refused them, and had them marked failed for five minutes.
+	test('a build that could not be asked what it serves is sent nothing, and tried again later', async () => {
+		const calls: string[] = [];
+		const game = (capabilities: InstanceType<typeof GameError>): WardogsClient =>
+			({
+				serverId: 'fake',
+				json: async (method: string, path: string) => {
+					calls.push(`${method} ${path}`);
+					if (path === '/v1/capabilities') throw capabilities;
+					if (path === '/v1/bans') return { bans: [] };
+					if (method === 'GET') return { reservedSlots: [] };
+					return { ok: true };
+				},
+				raw: async () => {
+					throw new GameError(404, 'No such endpoint.', 'no_route');
+				}
+			}) as unknown as WardogsClient;
+		// the slots earlier runs placed are not on this game
+		const empty = () =>
+			env.db.delete(serverReserved).where(eq(serverReserved.serverId, w.server.id));
+		await empty();
+		const late = await sync(game(new GameError(502, GAME_TEXT, 'unreachable')), null);
+		expect(late).toMatchObject({ ok: false, added: 0, failed: 0 });
+		expect(late.error).toBe('Could not reach the server.');
+		expect(calls.filter((c) => !c.startsWith('GET'))).toEqual([]);
+		const s = await stored();
+		expect(s.state).toEqual([]);
+		expect(s.lastError).toBe('Could not reach the server.');
+		// one that has no such route is from before it, and has the old ones
+		calls.length = 0;
+		await empty();
+		const old = await sync(game(new GameError(404, 'No such endpoint.', 'no_route')), null);
+		expect(old).toMatchObject({ ok: true, added: 1 });
+		expect(calls).toContain('POST /v1/reserved-slots');
 	});
 });

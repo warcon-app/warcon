@@ -3,6 +3,7 @@
 // database, so it is unit-tested with plain objects; feed.ts adds what only the database knows
 // (the open match, both factions) and writes.
 import { mapId } from '$lib/format';
+import { storableText } from './db/storable';
 
 export const FEED_TOKEN_PREFIX = 'wkf_';
 const FEED_TOKEN_RE = /^wkf_[A-Za-z0-9_-]{43}$/;
@@ -99,7 +100,9 @@ export interface ParsedBatch {
 }
 
 const STEAM_RE = /^\d{17}$/;
-const str = (v: unknown, max = 200): string => (typeof v === 'string' ? v.slice(0, max) : '');
+/** Text cut to `max`, with what Postgres refuses replaced: one such name would lose the whole batch. */
+const str = (v: unknown, max = 200): string =>
+	typeof v === 'string' ? storableText(v.slice(0, max)) : '';
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 /** A SteamID64, or ''. Never one cut from a longer id: seventeen digits of it name somebody else. */
 const steamIdOf = (v: unknown): string => (typeof v === 'string' && STEAM_RE.test(v) ? v : '');
@@ -140,13 +143,19 @@ export function shortTags(raw: unknown): string[] {
  */
 const SCRAMBLED: Record<string, string> = {
 	killerName: '_aaaakbmbgldlnphkmpecg',
+	killerId: '_aaaaiadgbafgpbbnioimn',
 	killerSteamId: '_aaaangoabmnmbgfnlmogj',
 	victimName: '_aaaakmcpaghopdhbaipfe',
+	victimId: '_aaaaihpmchabnekkojopa',
 	victimSteamId: '_aaaannjnonkfkpaboncip',
+	killerFaction: '_aaaanniikgomppmofgaap',
+	victimFaction: '_aaaanicbomeoabfjemlkn',
 	cause: '_aaaafpjmchpgonokionhp'
-	// not read: killerId _aaaaiadgbafgpbbnioimn, victimId _aaaaihpmchabnekkojopa,
-	// killerFaction _aaaanniikgomppmofgaap, victimFaction _aaaanicbomeoabfjemlkn
 };
+const KNOWN_SCRAMBLED = new Set(Object.values(SCRAMBLED));
+/** Whether a kill has a field under a scrambled name that is not one of those. */
+const hasStrangeName = (o: object): boolean =>
+	Object.keys(o).some((k) => k.startsWith('_') && !KNOWN_SCRAMBLED.has(k));
 
 /**
  * A kill that could not be read, as its fields' names in the order they came, each with the kind of
@@ -168,7 +177,11 @@ export function killShape(e: object): string {
 					: typeof v;
 	return Object.entries(e)
 		.slice(0, 40)
-		.map(([k, v]) => `${k.replace(/[^A-Za-z0-9_]/g, '?').slice(0, 40)} ${kind(v)}`)
+		.map(([k, v]) => {
+			// a name, not a place to put an id: the sender writes these
+			const name = k.replace(/\d{6,}/g, '?').replace(/[^A-Za-z0-9_]/g, '?');
+			return `${name.slice(0, 40)} ${kind(v)}`;
+		})
 		.join(', ');
 }
 
@@ -183,6 +196,10 @@ export function parseKill(e: unknown): ParsedKill | null {
 	const eventTime = num(o.eventTime);
 	if (!eventId || !victimSteamId || eventTime === null) return null;
 	const killerSteamId = steamIdOf(own('killerSteamId'));
+	const cause = str(own('cause'), 200) || null;
+	// No killer, or no cause, says something of a kill. Where a field goes by a name not known, that
+	// may be the one that is missing: the kill is not read as if it had none.
+	if ((!killerSteamId || !cause) && hasStrangeName(o)) return null;
 	const tags = shortTags(o.contextTags);
 	const headshot = tags.includes('Headshot');
 	const suicide = tags.includes('Suicide') || (!!killerSteamId && killerSteamId === victimSteamId);
@@ -196,7 +213,7 @@ export function parseKill(e: unknown): ParsedKill | null {
 		killerName: killerSteamId ? str(own('killerName')) : null,
 		victimSteamId,
 		victimName: str(own('victimName')),
-		cause: str(own('cause'), 200) || null,
+		cause,
 		// Unreal units are centimetres.
 		distanceM: distance === null ? null : Math.round(distance) / 100,
 		headshot,

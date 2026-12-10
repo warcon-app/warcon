@@ -385,9 +385,10 @@ is said where it was.
 - **Sign-in lockout**: failed sign-ins are counted per source address, and over
   `auth.maxAttemptsPerMinute` every route but `/v1/health` answers 429 `auth_locked_out` for
   `auth.cooldownSeconds`, the right password included.
-- **The rotation starts anywhere**: the patch notes say map rotation "is now randomized on every
-  server", so that servers no longer all come up on the same map. Whether that is the entry a server
-  starts on or the order too has not been seen.
+- **Servers start anywhere on their rotation**: the patch notes say map rotation "is now randomized on
+  every server". Seen that day: 21 servers came up on all four maps, and what plays next is still the
+  entry the rotation has next (the winner of 7 map votes of 7 was the next match). `GET /v1/rotation`
+  names a map by its id (`Russia`) where the status has the name players know (`Sabatulo`).
 - The reference `ServerSettings.ini` has a section new to these notes,
   `[/Script/HighPingKickRuntime.WDHighPingKickSettings]`: `MaxAveragePingMilliseconds` (0: off),
   checked about two minutes after every join, and `bSoftBanKickedPlayers`, which refuses a kicked
@@ -413,7 +414,7 @@ is said where it was.
   the look of a value says which field is which. Every other event type reads as it did, so this looks
   like an accident of the build; whether the next one sends the real names, these or others is not
   known. Warcon reads both by name (`SCRAMBLED` in `src/lib/server/feed-core.ts`), skips what it does not
-  know and logs its field names once (`killShape`).
+  know and logs its field names once an hour for each server (`killShape`).
 - **The event feed carries the chat.** A new type, `chat_message`: the common fields and `playerName`,
   `playerId`, `playerSteamId`, `faction`, `hiddenName`, `anonymous`, `channel`, `text`, `rawText`, `ping`,
   posted to every endpoint the server lists. Warcon drops it unread, as any type it does not know

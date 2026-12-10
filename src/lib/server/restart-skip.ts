@@ -1,13 +1,14 @@
-// The Skip map after restart rule. A WARDOGS server that restarts comes up on a map of the game's
-// own (standard Bakurani on Season 2 builds, as hosts report), not on its rotation, and follows the
-// rotation only once that first match ends: an infantry-only rotation still opens every day on a
-// standard match, and hosts end it by hand. The rule ends it at the worker's first look after the
+// The Skip map after restart rule. A WARDOGS server that restarts could come up on a map of the
+// game's own (standard Bakurani on Season 2 builds, as hosts report), not on its rotation, and follow
+// the rotation only once that first match ended: an infantry-only rotation still opened every day on
+// a standard match, and hosts ended it by hand. From 0.3.3 servers start on an entry of their
+// rotation, and the rule leaves those alone. The rule ends it at the worker's first look after the
 // restart, when the map and modes the server came up on are not an entry of its rotation. It ends
 // the match rather than asking for a map, so the game moves on along its rotation as at any match
 // end, its own place in the list with it. Once a run, for runs that start while the rule is on.
 import { ACTIONS } from './actions';
 import type { WardogsClient } from './rcon';
-import { isMod, mapName, prettify } from '../format';
+import { isMod, mapName, prettify, sameMap } from '../format';
 import type { MapSelection, Status } from '../types';
 
 /** The outbox action that ends the match a server came up on (not in ACTIONS). */
@@ -85,7 +86,7 @@ const modes = (ids: string[]) => ids.map(lower).filter(Boolean).sort().join('+')
  * status names), so a zone alone never makes the map count as off the rotation.
  */
 export const isEntry = (entry: MapSelection, on: MapSelection): boolean =>
-	lower(entry.map) === lower(on.map) &&
+	sameMap(entry.map, on.map) &&
 	modes(entry.experiences) === modes(on.experiences) &&
 	(!lower(entry.lighting) || lower(entry.lighting) === lower(on.lighting));
 

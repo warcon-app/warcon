@@ -276,6 +276,28 @@ describe('a kill under the scrambled names of 0.3.3', () => {
 		);
 	});
 
+	// A field left out means something: no killer is a death of the world's doing, no cause counts as
+	// a team kill whatever the weapon. One that is there under a name not known is not left out.
+	test('a kill with some of its names changed is skipped, not read as one without a killer or a cause', () => {
+		const renamed = (field: string) =>
+			Object.fromEntries(
+				Object.entries(scrambled).map(([k, v]) => [k === field ? '_aaaazzzzzzzz' : k, v])
+			);
+		expect(parseKill(renamed('_aaaangoabmnmbgfnlmogj'))).toBeNull(); // the killer's id
+		expect(parseKill(renamed('_aaaafpjmchpgonokionhp'))).toBeNull(); // the cause
+		expect(parseKill(renamed('_aaaannjnonkfkpaboncip'))).toBeNull(); // the victim's id
+		expect(parseBatch(batch([renamed('_aaaangoabmnmbgfnlmogj')])).unread).toContain(
+			'_aaaazzzzzzzz 17 digits'
+		);
+		// one more field than is known takes nothing from a kill that is all there
+		expect(parseKill({ ...scrambled, _aaaazzzzzzzz: 'Gold' })).toEqual(parseKill(killed));
+	});
+
+	test('text Postgres refuses is stored as something it takes', () => {
+		const k = parseKill({ ...killed, killerName: 'Al\0pha', victimName: 'Bra\ud800vo' });
+		expect(k).toMatchObject({ killerName: 'Al\ufffdpha', victimName: 'Bra\ufffdvo' });
+	});
+
 	test('only a kill is told: not chat, a join, or an event of a type not known', () => {
 		const said = { eventId: 'x', playerName: 'Alpha', text: 'push the hill', rawText: 'push' };
 		const b = parseBatch(
@@ -294,13 +316,15 @@ describe('a kill under the scrambled names of 0.3.3', () => {
 		const odd = {
 			type: 'killed',
 			['x'.repeat(500)]: 'v',
+			Alpha_76561198000000001_x: 'v',
 			'a\nb": {evil}': { deep: 'Alpha' },
 			...Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`k${i}`, null]))
 		};
 		const told = killShape(odd);
 		expect(told.length).toBeLessThan(2500);
 		expect(told).toMatch(/^[A-Za-z0-9_?, ]+$/);
-		expect(told).not.toContain('Alpha');
+		expect(told).not.toContain('76561198000000001');
+		expect(told).not.toContain('deep');
 		expect(told.split(', ')).toHaveLength(40);
 	});
 });

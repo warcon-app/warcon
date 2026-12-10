@@ -167,24 +167,35 @@ describe.skipIf(!hasTestDb)('kill feed ingest', () => {
 		});
 	});
 
-	test('kills under names not known are not guessed at, and logged once by their fields alone', async () => {
+	test('kills under names not known are not guessed at, and logged by their fields alone', async () => {
 		const w = await seedWorld(env);
 		const logged: string[] = [];
 		const spy = spyOn(console, 'warn').mockImplementation((...a: unknown[]) => {
 			logged.push(a.join(' '));
 		});
+		const at = Date.now();
+		const post = async (serverId: string, minutes: number, prefix = '_zzzz') => {
+			const body = {
+				...batchOf([]),
+				events: [scrambled(randomUUID(), prefix), scrambled(randomUUID(), prefix)]
+			};
+			const r = await ingestBatch(env, serverId, body, new Date(at + minutes * 60_000));
+			expect(r).toMatchObject({ accepted: 0, skipped: 2, kills: [] });
+		};
 		try {
-			for (let i = 0; i < 3; i++) {
-				const r = await ingestBatch(env, w.server.id, {
-					...batchOf([]),
-					events: [scrambled(randomUUID(), '_zzzz'), scrambled(randomUUID(), '_zzzz')]
-				});
-				expect(r).toMatchObject({ accepted: 0, skipped: 2, kills: [] });
-			}
+			// once an hour for a server, however many shapes it sends
+			for (let i = 0; i < 30; i++) await post(w.server.id, i, `_z${'abcdefghij'[i % 10]}`);
+			expect(logged).toHaveLength(1);
+			// which keeps no other server from being told of
+			await post(w.otherServer.id, 31);
+			expect(logged).toHaveLength(2);
+			await post(w.server.id, 61);
+			expect(logged).toHaveLength(3);
+			expect(logged[1]).toContain(w.otherServer.id);
+			logged.splice(0, 1);
 		} finally {
 			spy.mockRestore();
 		}
-		expect(logged).toHaveLength(1);
 		expect(logged[0]).toContain('_zzzzngoabmnmbgfnlmogj 17 digits');
 		for (const value of ['76561198', 'Alpha', 'Bravo', 'Lonestar', 'AK74M', '3ff278214bfe'])
 			expect(logged[0]).not.toContain(value);

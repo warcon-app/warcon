@@ -31,7 +31,7 @@ import { GameError, type WardogsClient } from './rcon';
 import { settingsFingerprint } from './fingerprint';
 import { rewriteRotation } from './rotation-shuffle';
 import { entryKey } from '../rotation-doc';
-import { mapId, mapName } from '../format';
+import { mapId, mapName, sameMap } from '../format';
 import { MAX_CHAT } from '../chat';
 import { oneLine } from '../saved-messages';
 import { COMMAND_PREFIX } from '../chat-commands';
@@ -110,10 +110,6 @@ export interface VoteOption {
 	index: number;
 	entry: MapSelection;
 }
-
-/** Two names of one map, however each was given (the status may name it as players know it). */
-export const sameMap = (a: string, b: string): boolean =>
-	!!a && !!b && mapId(a).toLowerCase() === mapId(b).toLowerCase();
 
 /**
  * What a vote offers, from the rotation the server plays: going round the list from the entry it

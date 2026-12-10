@@ -329,17 +329,35 @@ describe('the demo game on 0.3.3', () => {
 		expect(reserved(key)).toEqual(before);
 	});
 
-	test('lists the routes it answers and no others, as either build', () => {
-		const key = randomUUID();
-		const doc = () => JSON.parse(call(key, 'GET', '/v1/capabilities').text);
-		expect(doc().routes).toContain('POST /v1/reserved-slots/remove');
-		expect(doc().routes).not.toContain('GET /v1/catalog/maps/{map}/experiences');
-		expect(doc().settings.length).toBeGreaterThan(0);
+	test('answers every read it lists and not the one the game took away, as either build', () => {
+		const doc = (key: string) => JSON.parse(call(key, 'GET', '/v1/capabilities').text);
+		const answers = (route: string) => {
+			const [method, path] = route.split(' ');
+			const res = call(randomUUID(), method, path.replace('{map}', 'Kavkazi'));
+			return !(res.status === 404 && JSON.parse(res.text).error?.message === 'No such endpoint.');
+		};
+		const PER_MAP = 'GET /v1/catalog/maps/{map}/experiences';
+		const REMOVE = 'POST /v1/reserved-slots/remove';
+		const check = (listed: string[]) => {
+			const reads = listed.filter((r) => r.startsWith('GET '));
+			expect(reads.length).toBeGreaterThan(12);
+			for (const r of [...reads, ...listed.filter((x) => x === REMOVE)])
+				expect([r, answers(r)]).toEqual([r, true]);
+			for (const r of [PER_MAP, REMOVE].filter((x) => !listed.includes(x)))
+				expect([r, answers(r)]).toEqual([r, false]);
+		};
+		const now = doc(randomUUID());
+		expect(now.routes).toContain(REMOVE);
+		expect(now.routes).not.toContain(PER_MAP);
+		expect(now.settings.length).toBeGreaterThan(0);
+		check(now.routes);
 		process.env.MOCK_LIVE_BUILD = 'true';
 		try {
-			expect(doc().routes).not.toContain('POST /v1/reserved-slots/remove');
-			expect(doc().routes).toContain('GET /v1/catalog/maps/{map}/experiences');
-			expect(doc().settings).toBeUndefined();
+			const before = doc(randomUUID());
+			expect(before.routes).not.toContain(REMOVE);
+			expect(before.routes).toContain(PER_MAP);
+			expect(before.settings).toBeUndefined();
+			check(before.routes);
 		} finally {
 			delete process.env.MOCK_LIVE_BUILD;
 		}
