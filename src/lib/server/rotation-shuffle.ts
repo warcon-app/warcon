@@ -10,6 +10,7 @@
 // back, and is turned once more if the server does not have the map after the one on next.
 import { ApiError, str } from './http';
 import { ACTIONS, configResult, readConfig } from './actions';
+import { writeConfig } from './config-edits';
 import { classifyGameError, GameError, type WardogsClient } from './rcon';
 import {
 	alignRotation,
@@ -125,7 +126,7 @@ export async function rewriteRotation(
 		const entries = order(rotation);
 		if (!entries) return null;
 		const text = rotationIntoText(doc.text, { ...rotation, mode: 'ordered', entries });
-		const { status, body, etag } = await client.configCall('PUT', '/v1/config', text, doc.revision);
+		const { status, body, etag } = await writeConfig(client, doc, text);
 		const r = configResult(status, body, etag);
 		if (r.ok) return entries;
 		if (r.conflict && !attempt) continue;

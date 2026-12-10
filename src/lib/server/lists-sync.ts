@@ -15,8 +15,10 @@ import { banUid, renderBanMessage } from '$lib/ban-message';
 import { ApiError, forLog } from './http';
 import { writeAudit } from './audit';
 import { ACTIONS, configResult, liveReservedIds, readConfig } from './actions';
+import { takesEdits, writeConfig } from './config-edits';
 import { withServer, type Priority } from './dispatcher';
 import { classifyGameError, GameError, WardogsClient } from './rcon';
+import { S_SESSION } from '$lib/config-fields';
 import { RESERVED_KEY, reservedFromText, reservedIntoText } from '$lib/reserved-doc';
 import {
 	listEntries,
@@ -472,6 +474,8 @@ export function syncPhrase(err: unknown): string {
 	if (code === 'revision_conflict')
 		return 'The config document kept changing during the write; it is tried again.';
 	if (code === 'bad_response') return 'The server did not answer as expected.';
+	if (code === 'document_too_large') return DOCUMENT_FULL;
+	if (code === 'not_listed') return 'The server did not find every entry to take off.';
 	if (err.status === 401 || err.status === 403) return 'The server refused the RCON password.';
 	if (err.status >= 500) return 'The server failed to answer.';
 	return `Refused by the server (${err.status}${/^[a-z_]{1,40}$/.test(code) ? `, ${code}` : ''}).`;
@@ -775,12 +779,13 @@ export function fitting(text: string, kept: string[], adds: string[]): string[] 
 
 /**
  * On a build that takes reserved slots through its config document: every change for the server in
- * one write. One read, one PUT against the revision read, one look at the running list. On a
+ * one write. One read, one write against the revision read, one look at the running list. On a
  * revision conflict the document is read again and the same changes made to what it now holds (an
  * add already there and a removal already gone change nothing), so the other writer's edit stays; a
- * second conflict fails the run's changes. Removals always go in; adds go in by priority while the
- * document stays within the budget, and the rest wait as failed until there is room. The document's
- * text never leaves this function and no error of the game's is kept (see syncPhrase).
+ * second conflict fails the run's changes. Removals always go in; so do adds where the build takes
+ * changes to one setting, and elsewhere they go in by priority while the document stays within the
+ * budget, and the rest wait as failed until there is room. The document's text never leaves this
+ * function and no error of the game's is kept (see syncPhrase).
  */
 async function throughDocument(
 	client: WardogsClient,
@@ -796,14 +801,17 @@ async function throughDocument(
 			const before = reservedFromText(doc.text);
 			const kept = before.filter((id) => !removing.has(id));
 			const fresh = adds.map((a) => a.steamId).filter((id) => !kept.includes(id));
-			const ids = [...kept, ...fitting(doc.text, kept, fresh)];
+			let placing = fitting(doc.text, kept, fresh);
+			// Only what changes is sent once the document is past that, where the build takes it.
+			if (placing.length < fresh.length && (await takesEdits(client, S_SESSION, RESERVED_KEY)))
+				placing = fresh;
+			const ids = [...kept, ...placing];
 			const changed = ids.length !== before.length || ids.some((id, i) => id !== before[i]);
 			if (changed) {
-				const { status, body, etag } = await client.configCall(
-					'PUT',
-					'/v1/config',
-					reservedIntoText(doc.text, ids),
-					doc.revision
+				const { status, body, etag } = await writeConfig(
+					client,
+					doc,
+					reservedIntoText(doc.text, ids)
 				);
 				const r = configResult(status, body, etag);
 				if (r.conflict) {

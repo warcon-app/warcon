@@ -8,7 +8,7 @@
 import { createHash } from 'node:crypto';
 import type { GameResponse } from './transport';
 import { rotationFromText } from '../rotation-doc';
-import { getScalar, parseIni } from '../config-doc';
+import { getArray, getScalar, parseIni, setArrayInText, setScalarInText } from '../config-doc';
 import {
 	hasReservedKey,
 	reservedFromText,
@@ -224,7 +224,9 @@ const LIVE_BUILD_MISSING = new Set([
 	// Season 3 on
 	'GET /v1/chat/terms',
 	'POST /v1/chat/terms',
-	'GET /v1/chat'
+	'GET /v1/chat',
+	// 0.3.3 (CL-548173) on
+	'PATCH /v1/config'
 ]);
 const liveBuild = () => /^(1|true|yes)$/i.test(process.env.MOCK_LIVE_BUILD || '');
 // Routes the game has taken away (0.3.3, 2026-12-10): served under MOCK_LIVE_BUILD alone, which
@@ -325,6 +327,7 @@ const CAPABILITY_ROUTES = [
 	'GET /v1/config',
 	'POST /v1/config/validate',
 	'PUT /v1/config',
+	'PATCH /v1/config',
 	'GET /v1/feed',
 	'GET /v1/chat/terms',
 	'POST /v1/chat/terms',
@@ -1158,31 +1161,92 @@ function entryOut(e: Entry, i: number, s: State) {
 	});
 }
 
+/** The document's settings that hold a list. */
+const LISTS = new Set([
+	'DefaultBannedPlayerIds',
+	'DefaultReservedPlayerIds',
+	'PlayerIdentityEntries',
+	'RotationEntries',
+	'ServerWelcomeMessageLines'
+]);
+
 /**
  * From 0.3.3 the capabilities document also lists the config file's settings, each with its value
- * now. Two of them stand for the list here, the RCON password unmasked: what the game masks has
- * not been seen, and nothing of the list may leave the panel (capabilityFacts in actions.ts).
+ * now and the id PATCH /v1/config knows it by. The RCON password is among them unmasked here: what
+ * the game masks has not been seen, and no value of the list may leave the panel (capabilityFacts in
+ * actions.ts).
  */
-const describedSettings = (s: State) => [
-	{
-		id: 'WDGameSession.ServerName',
-		section: '/Script/WDGame.WDGameSession',
-		key: 'ServerName',
-		type: 'string',
-		value: s.serverName,
-		takesEffect: 'applied',
-		editableInRcon: true
-	},
-	{
-		id: 'WDRCONSettings.Password',
-		section: '/Script/WDRCON.WDRCONSettings',
-		key: 'Password',
-		type: 'string',
-		value: MOCK_PASSWORD,
-		takesEffect: 'next-restart',
-		fileOnly: true
+function describedSettings(s: State) {
+	const doc = parseIni(s.configText);
+	return configSections().flatMap((c) =>
+		c.allowedKeys.map((key) => ({
+			id: `${c.section.split('.').at(-1)}.${key}`,
+			section: c.section,
+			key,
+			array: LISTS.has(key),
+			value: LISTS.has(key)
+				? getArray(doc, c.section, key).join(',')
+				: (getScalar(doc, c.section, key) ?? (key === 'Password' ? MOCK_PASSWORD : '')),
+			takesEffect: c.appliesWhen,
+			...(c.section === '/Script/WDRCON.WDRCONSettings'
+				? { fileOnly: true }
+				: { editableInRcon: true })
+		}))
+	);
+}
+
+/**
+ * PATCH /v1/config as the WARDOGS team's reference has it (2026-12-10; a live server's answer has not
+ * been seen): each edit adds to a list, takes from one or sets a value, and the answer says what it
+ * did. The whole request is refused at the first edit that cannot be made.
+ */
+function editDocument(
+	s: State,
+	edits: unknown
+): { text: string; done: Record<string, unknown>[] } | GameResponse {
+	const strings = (v: unknown): v is string[] =>
+		Array.isArray(v) && v.every((x) => typeof x === 'string');
+	const settings = describedSettings(s);
+	let text = s.configText;
+	const done: Record<string, unknown>[] = [];
+	if (!Array.isArray(edits) || !edits.length)
+		return fail(400, 'The body holds edits, a list of changes.', 'bad_body');
+	for (const e of edits as Record<string, unknown>[]) {
+		const d = settings.find((x) => x.id === e?.setting);
+		if (!d || !('editableInRcon' in d))
+			return fail(400, `${e?.setting} is not a setting RCON may change.`, 'setting_not_editable');
+		if (d.key === 'DefaultBannedPlayerIds')
+			return fail(400, 'Bans have routes of their own.', 'setting_managed_by_actions');
+		const ops = ['add', 'remove', 'set'].filter((k) => k in e);
+		const value = e[ops[0]];
+		if (ops.length !== 1 || !(strings(value) || (ops[0] === 'set' && typeof value === 'string')))
+			return fail(400, 'An edit takes one of add, remove and set.', 'bad_body');
+		if (ops[0] === 'set') {
+			if (strings(value) !== d.array)
+				return fail(400, `${d.id} takes ${d.array ? 'a list' : 'one value'}.`, 'bad_body');
+			text = strings(value)
+				? setArrayInText(text, d.section, d.key, value, (v) => v)
+				: setScalarInText(text, d.section, d.key, value as string);
+			done.push({ setting: d.id, set: true });
+			continue;
+		}
+		if (!d.array) return fail(400, `${d.id} is not a list.`, 'not_an_array');
+		const had = getArray(parseIni(text), d.section, d.key, (v) => v);
+		const named = new Set(value as string[]);
+		const list =
+			ops[0] === 'add'
+				? [...had, ...[...named].filter((v) => !had.includes(v))]
+				: had.filter((v) => !named.has(v));
+		text = setArrayInText(text, d.section, d.key, list, (v) => v);
+		const changed = Math.abs(list.length - had.length);
+		done.push(
+			ops[0] === 'add'
+				? { setting: d.id, added: changed, alreadyListed: named.size - changed }
+				: { setting: d.id, removed: changed, notListed: named.size - changed }
+		);
 	}
-];
+	return { text, done };
+}
 
 export function mockHandle(
 	key: string,
@@ -1207,7 +1271,7 @@ export function mockHandle(
 		);
 	}
 	if (body !== undefined && Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES)
-		return fail(413, 'Request body too large.', 'payload_too_large');
+		return fail(413, 'Request body too large.', 'request_too_large');
 	const s = stateFor(key);
 	const [path, query = ''] = rawPath.split('?');
 	const qs = new URLSearchParams(query);
@@ -1235,7 +1299,11 @@ export function mockHandle(
 			build: liveBuild() ? '++Wardogs+Live-CL-501228' : '++Wardogs+Demo-CL-501228',
 			auth: { scheme: 'bearer', header: 'Authorization' },
 			limits: { maxBodyBytes: MAX_BODY_BYTES, maxRequestsPerMinutePerIp: 600 },
-			config: { writable: true, document: '/v1/config' },
+			config: {
+				writable: true,
+				document: '/v1/config',
+				...(liveBuild() ? {} : { edit: '/v1/config' })
+			},
 			routes: servedRoutes(),
 			...(liveBuild() ? {} : { settings: describedSettings(s) })
 		});
@@ -1616,8 +1684,11 @@ export function mockHandle(
 			{ etag: `"${revision}"` }
 		);
 	}
-	if (route === 'POST config/validate' || route === 'PUT config') {
-		const text = body || '';
+	if (route === 'POST config/validate' || route === 'PUT config' || route === 'PATCH config') {
+		const edited = route === 'PATCH config' ? editDocument(s, b.edits) : null;
+		if (edited && 'status' in edited) return edited;
+		const writes = route !== 'POST config/validate';
+		const text = edited ? edited.text : body || '';
 		const errors: { line: number; message: string }[] = [];
 		text.split(/\r?\n/).forEach((line, i) => {
 			const t = line.trim();
@@ -1638,7 +1709,7 @@ export function mockHandle(
 		}
 		const current = `demo${String(s.configRevision).padStart(8, '0')}`;
 		const ifMatch = (headers['if-match'] || headers['If-Match'] || '').replace(/"/g, '');
-		if (route === 'PUT config' && ifMatch && ifMatch !== current && qs.get('force') !== 'true') {
+		if (writes && ifMatch && ifMatch !== current && qs.get('force') !== 'true') {
 			return ok(
 				{
 					ok: false,
@@ -1678,7 +1749,7 @@ export function mockHandle(
 				state: c.appliesWhen,
 				detail: ''
 			}));
-		if (route === 'PUT config') {
+		if (writes) {
 			// The reserved list lives in the document. A document that carries the key replaces the
 			// list (how the console and Warcon reserve slots on builds without the live routes); one
 			// without it gets the current list written back, so the two never disagree.
@@ -1742,7 +1813,8 @@ export function mockHandle(
 			errors: [],
 			changed: [],
 			warnings: [],
-			timingsMs: { total: 3.2 }
+			timingsMs: { total: 3.2 },
+			...(edited ? { edits: edited.done } : {})
 		});
 	}
 	// Live builds answer a missing route exactly like this; a missing item has its own code.

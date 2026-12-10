@@ -1,6 +1,7 @@
 // The Live server name rule's write, at the worker's look (live-name.ts says when and why).
 import { ApiError, forLog } from './http';
 import { configResult, readConfig } from './actions';
+import { writeConfig } from './config-edits';
 import { classifyGameError, GameError, type WardogsClient } from './rcon';
 import { syncPhrase } from './lists-sync';
 import { applyTriggerUpdates } from './outbox';
@@ -62,7 +63,7 @@ export async function writeServerName(
 	if (ifNow !== undefined && held !== unquote(ifNow)) return 'changed';
 	const text = setScalarInText(doc.text, S_SESSION, 'ServerName', name);
 	if (text === doc.text) return 'same';
-	const { status, body, etag } = await client.configCall('PUT', '/v1/config', text, doc.revision);
+	const { status, body, etag } = await writeConfig(client, doc, text);
 	const r = configResult(status, body, etag);
 	if (r.ok) return 'written';
 	if (r.conflict)
