@@ -13,6 +13,21 @@ describe('kill feed setup', () => {
 		expect(usesEventFeed([{ ...rcon, allowedKeys: ['bEnabled', 'Password', 'Port'] }])).toBe(false);
 		expect(usesEventFeed(null)).toBe(false);
 	});
+	test('a document that lists no allowed keys goes by the build: one that reports on its feed has it', () => {
+		// 0.3.3 describes its settings elsewhere, and need not list them in the document too
+		const bare = { section: '/Script/WDRCON.WDRCONSettings', appliesWhen: 'next-restart' };
+		expect(usesEventFeed([bare], true)).toBe(true);
+		expect(usesEventFeed([{ ...bare, allowedKeys: [] }], true)).toBe(true);
+		expect(usesEventFeed([], true)).toBe(true);
+		// a build from before Season 2 serves no such report
+		expect(usesEventFeed([bare], false)).toBe(false);
+		// where the document does list them, its word is the one that counts
+		const listed = { ...bare, allowedKeys: ['bEnabled', 'Password', 'Port'] };
+		expect(usesEventFeed([bare, listed], true)).toBe(false);
+		// and with no document read yet there is nothing to say
+		expect(usesEventFeed(null, true)).toBe(false);
+		expect(usesEventFeed(undefined, true)).toBe(false);
+	});
 	test('the lines switch the feed on, name this panel with its token, and name the server', () => {
 		const lines = eventFeedLines('https://console.example', 'wkf_abc', '[EU] "Night" #1');
 		expect(lines).toBe(

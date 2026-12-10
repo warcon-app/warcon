@@ -35,7 +35,8 @@ const FEATURES: Features = {
 	rotationSave: true,
 	liveSettings: true,
 	serverId: true,
-	chat: false
+	chat: false,
+	feed: false
 };
 
 /** A game that lists nothing and refuses every change with its own text. */

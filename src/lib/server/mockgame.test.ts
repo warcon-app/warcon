@@ -4,7 +4,7 @@ import { describe, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { drainMockFeed, mockHandle, MOCK_PASSWORD } from './mockgame';
 import { parseBatch } from './feed-core';
-import { isMod, takesLighting } from '../format';
+import { experiencesOn, isMod, takesLighting } from '../format';
 import { rotationFromText, rotationIntoText } from '../rotation-doc';
 import { S_STATE } from '../config-fields';
 import { WELCOME_KEYS, welcomeLinesFromText, welcomeLinesIntoText } from '../welcome-doc';
@@ -75,10 +75,12 @@ describe('the demo game on Season 3', () => {
 		expect(all).toContain('KOTH_LimitedGear');
 		expect(all).toContain('LimitedGear');
 		for (const map of maps) {
-			const own = json(key, 'GET', `/v1/catalog/maps/${map.id}/experiences`)
-				.experiences as string[];
 			// one game mode, named for its place, and the three modifiers, Limited Gear under both
 			// the ids a live server lists it by
+			const own = experiencesOn(
+				map.id,
+				all.map((id) => ({ id }))
+			).map((e) => e.id);
 			expect(own.filter((id) => !isMod(id))).toHaveLength(1);
 			expect(own.filter(isMod).sort()).toEqual([
 				'KOTH_Hardcore',
@@ -86,12 +88,19 @@ describe('the demo game on Season 3', () => {
 				'KOTH_LimitedGear',
 				'LimitedGear'
 			]);
-			// each is in the list of them all
-			for (const id of own) expect(all).toContain(id);
+			// the list per map that builds before 0.3.3 gave, which the demo gives only as one of them
+			const path = `/v1/catalog/maps/${map.id}/experiences`;
+			expect(json(key, 'GET', path)).toMatchObject({
+				status: 404,
+				error: { code: 'not_found', message: 'No such endpoint.' }
+			});
+			process.env.MOCK_LIVE_BUILD = 'true';
+			try {
+				expect(json(key, 'GET', path).experiences.sort()).toEqual(own.sort());
+			} finally {
+				delete process.env.MOCK_LIVE_BUILD;
+			}
 		}
-		expect(json(key, 'GET', '/v1/catalog/maps/Russia/experiences').experiences).toContain(
-			'Moscow_KOTH_01'
-		);
 	});
 
 	test('travels to Sabatulo on a lighting it takes, and refuses one it does not', () => {
@@ -290,6 +299,49 @@ describe("the demo game's welcome popup", () => {
 		} finally {
 			if (before === undefined) delete process.env.MOCK_LIVE_BUILD;
 			else process.env.MOCK_LIVE_BUILD = before;
+		}
+	});
+});
+
+// 0.3.3 (2026-12-10): reserved slots have routes that take a list, and the capabilities document
+// describes every setting with its value (the official console's reference).
+describe('the demo game on 0.3.3', () => {
+	const ID = '76561198000000777';
+	const reserved = (key: string) =>
+		JSON.parse(call(key, 'GET', '/v1/reserved-slots').text).reservedSlots as string[];
+
+	test('takes a list of reserved slots, and refuses the single steamId of before', () => {
+		const key = randomUUID();
+		const before = reserved(key);
+		const old = call(key, 'POST', '/v1/reserved-slots', { steamId: ID });
+		expect(old.status).toBe(400);
+		expect(JSON.parse(old.text).error).toEqual({
+			code: 'missing_input',
+			message: 'Error: playerIds is required.'
+		});
+		expect(reserved(key)).toEqual(before);
+		expect(call(key, 'POST', '/v1/reserved-slots', { playerIds: [ID, ID] }).status).toBe(200);
+		expect(reserved(key)).toEqual([...before, ID]);
+		expect(JSON.parse(call(key, 'GET', '/v1/config').text).text).toContain(ID);
+		// one that is there already is no refusal
+		expect(call(key, 'POST', '/v1/reserved-slots', { playerIds: [ID] }).status).toBe(200);
+		expect(call(key, 'POST', '/v1/reserved-slots/remove', { playerIds: [ID] }).status).toBe(200);
+		expect(reserved(key)).toEqual(before);
+	});
+
+	test('lists the routes it answers and no others, as either build', () => {
+		const key = randomUUID();
+		const doc = () => JSON.parse(call(key, 'GET', '/v1/capabilities').text);
+		expect(doc().routes).toContain('POST /v1/reserved-slots/remove');
+		expect(doc().routes).not.toContain('GET /v1/catalog/maps/{map}/experiences');
+		expect(doc().settings.length).toBeGreaterThan(0);
+		process.env.MOCK_LIVE_BUILD = 'true';
+		try {
+			expect(doc().routes).not.toContain('POST /v1/reserved-slots/remove');
+			expect(doc().routes).toContain('GET /v1/catalog/maps/{map}/experiences');
+			expect(doc().settings).toBeUndefined();
+		} finally {
+			delete process.env.MOCK_LIVE_BUILD;
 		}
 	});
 });

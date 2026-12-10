@@ -211,6 +211,7 @@ const JOINERS = [
 // and report the live build string, so that build's behaviour can be exercised without a real server.
 const LIVE_BUILD_MISSING = new Set([
 	'POST /v1/reserved-slots',
+	'POST /v1/reserved-slots/remove',
 	'DELETE /v1/reserved-slots/{steamId}',
 	'POST /v1/rotation/entries',
 	'DELETE /v1/rotation/entries/{index}',
@@ -225,6 +226,9 @@ const LIVE_BUILD_MISSING = new Set([
 	'GET /v1/chat'
 ]);
 const liveBuild = () => /^(1|true|yes)$/i.test(process.env.MOCK_LIVE_BUILD || '');
+// Routes the game has taken away (0.3.3, 2026-12-10): served under MOCK_LIVE_BUILD alone, which
+// stands in for a build from before. The official console reads the whole list of experiences then.
+const RETIRED = new Set(['GET /v1/catalog/maps/{map}/experiences']);
 // With MOCK_LIVE_ADDS=now as well, a slot added to the document is reserved at once while one taken
 // out stays until a restart: what a live server was seen doing once (2026-09-15). Unset, both wait.
 const liveAddsNow = () => liveBuild() && /^now$/i.test(process.env.MOCK_LIVE_ADDS || '');
@@ -275,8 +279,10 @@ const prematchMinimum = (text: string): number => {
 	);
 	return Number.isInteger(n) && n >= 0 ? n : PREMATCH_MINIMUM;
 };
-const servedRoutes = () =>
-	liveBuild() ? CAPABILITY_ROUTES.filter((r) => !LIVE_BUILD_MISSING.has(r)) : CAPABILITY_ROUTES;
+const servedRoutes = () => {
+	const missing = liveBuild() ? LIVE_BUILD_MISSING : RETIRED;
+	return CAPABILITY_ROUTES.filter((r) => !missing.has(r));
+};
 
 const CAPABILITY_ROUTES = [
 	'GET /v1/capabilities',
@@ -309,6 +315,7 @@ const CAPABILITY_ROUTES = [
 	'PATCH /v1/settings',
 	'GET /v1/reserved-slots',
 	'POST /v1/reserved-slots',
+	'POST /v1/reserved-slots/remove',
 	'DELETE /v1/reserved-slots/{steamId}',
 	'GET /v1/sponsor',
 	'GET /v1/audit',
@@ -1148,6 +1155,32 @@ function entryOut(e: Entry, i: number, s: State) {
 	};
 }
 
+/**
+ * From 0.3.3 the capabilities document also lists the config file's settings, each with its value
+ * now. Two of them stand for the list here, the RCON password unmasked: what the game masks has
+ * not been seen, and nothing of the list may leave the panel (capabilityFacts in actions.ts).
+ */
+const describedSettings = (s: State) => [
+	{
+		id: 'WDGameSession.ServerName',
+		section: '/Script/WDGame.WDGameSession',
+		key: 'ServerName',
+		type: 'string',
+		value: s.serverName,
+		takesEffect: 'applied',
+		editableInRcon: true
+	},
+	{
+		id: 'WDRCONSettings.Password',
+		section: '/Script/WDRCON.WDRCONSettings',
+		key: 'Password',
+		type: 'string',
+		value: MOCK_PASSWORD,
+		takesEffect: 'next-restart',
+		fileOnly: true
+	}
+];
+
 export function mockHandle(
 	key: string,
 	method: string,
@@ -1189,6 +1222,8 @@ export function mockHandle(
 			)
 			.join('/')}`;
 		if (LIVE_BUILD_MISSING.has(pattern)) return fail(404, 'No such endpoint.', 'not_found');
+	} else if (m === 'GET' && p[0] === 'catalog' && p[1] === 'maps' && p[3] === 'experiences') {
+		return fail(404, 'No such endpoint.', 'not_found');
 	}
 	if (route === 'GET capabilities') {
 		// The document live build CL-501228 sends (2026-09-14), with the demo's own build string.
@@ -1198,7 +1233,8 @@ export function mockHandle(
 			auth: { scheme: 'bearer', header: 'Authorization' },
 			limits: { maxBodyBytes: MAX_BODY_BYTES, maxRequestsPerMinutePerIp: 600 },
 			config: { writable: true, document: '/v1/config' },
-			routes: servedRoutes()
+			routes: servedRoutes(),
+			...(liveBuild() ? {} : { settings: describedSettings(s) })
 		});
 	}
 	if (route === 'GET health') {
@@ -1521,20 +1557,34 @@ export function mockHandle(
 	if (route === 'GET reserved-slots') {
 		return ok({ reservedSlots: s.reserved });
 	}
-	if (route === 'POST reserved-slots') {
-		if (!/^\d{17}$/.test(String(b.steamId || ''))) {
-			return fail(400, 'steamId must be a 17-digit SteamID64.');
-		}
-		if (s.reserved.includes(b.steamId)) {
-			return fail(409, `SteamId ${b.steamId} is already reserved.`, 'already_reserved');
-		}
+	// The list-taking routes of 0.3.3: the body is the official console's reference (2026-12-10), the
+	// refusal what a live server (CL-548173) answers the single steamId of before. Its answer to a
+	// list has not been seen; the reference calls it plain text.
+	if (route === 'POST reserved-slots' || route === 'POST reserved-slots/remove') {
+		const ids: unknown = b.playerIds;
+		if (!Array.isArray(ids) || !ids.length)
+			return fail(400, 'Error: playerIds is required.', 'missing_input');
+		if (!ids.every((id) => /^\d{17}$/.test(String(id))))
+			return fail(400, 'Error: playerIds takes SteamID64s.', 'bad_body');
+		const adding = !p[1];
+		const named = [...new Set(ids.map(String))];
+		const moved = named.filter((id) => s.reserved.includes(id) !== adding);
 		// The list has no length limit: MaxReservedSlots holds player slots back, it does not cap it.
-		s.reserved.push(b.steamId);
+		s.reserved = adding
+			? [...s.reserved, ...moved]
+			: s.reserved.filter((id) => !moved.includes(id));
 		// Persisted to the document like the real server, whose revision moves with the file.
-		s.configText = reservedIntoText(s.configText, s.reserved);
-		s.configRevision++;
-		log(s, 'COMMAND', `reserved add ${b.steamId}`);
-		return ok({ message: `Reserved slot added for ${b.steamId}.` });
+		if (moved.length) {
+			s.configText = reservedIntoText(s.configText, s.reserved);
+			s.configRevision++;
+		}
+		log(s, 'COMMAND', `reserved ${adding ? 'add' : 'remove'} ${named.join(' ')}`);
+		const rest = named.length - moved.length;
+		return ok({
+			message: adding
+				? `Added ${moved.length}, already listed ${rest}.`
+				: `Removed ${moved.length}, not listed ${rest}.`
+		});
 	}
 	if (m === 'DELETE' && p[0] === 'reserved-slots' && p[1]) {
 		if (!s.reserved.includes(p[1])) {

@@ -8,7 +8,7 @@ import { classifyGameError, etagOf, GameError, parseJson, WardogsClient } from '
 import { giveRate, takeRate } from './ratelimit';
 import { steamIdRefusal } from './steam';
 import { reservedFromText, reservedIntoText } from '../reserved-doc';
-import { saneScores } from '../format';
+import { experiencesOn, saneScores } from '../format';
 import { MAX_CHAT } from '../chat';
 import { hideSecretValues, redactSecrets, restoreSecrets, SECRET_PLACEHOLDER } from '../config-doc';
 import { feedReportOf } from '../feed-report';
@@ -152,6 +152,46 @@ export const configResult = (status: number, body: any, etag = '') => ({
 const isNoRoute = (err: unknown): boolean =>
 	err instanceof GameError && (err.code === 'no_route' || err.status === 405);
 
+/** A read's answer, or null where the build does not serve the route; any other failure is thrown. */
+async function servedOnly<T>(read: Promise<T>): Promise<T | null> {
+	try {
+		return await read;
+	} catch (err) {
+		if (isNoRoute(err)) return null;
+		throw err;
+	}
+}
+
+/** What the panel takes from each part of the capabilities document. */
+const CAPABILITY_FACTS = {
+	auth: ['scheme', 'header', 'maxAttemptsPerMinute', 'cooldownSeconds'],
+	limits: ['maxBodyBytes', 'maxRequestsPerMinutePerIp'],
+	config: ['writable', 'document', 'edit']
+} as const;
+
+/**
+ * The capabilities document kept to the build's own facts, by name. Since 0.3.3 the same document
+ * lists every setting of the config file with its value now, so the rest of it is the config
+ * document by another name: it stays in the panel, whatever the game says it has masked.
+ */
+function capabilityFacts(data: any): Record<string, unknown> {
+	const keep = (from: any, keys: readonly string[]) => {
+		const out: Record<string, unknown> = {};
+		for (const k of keys) {
+			const v = from?.[k];
+			if (typeof v === 'string') out[k] = v.slice(0, 200);
+			else if (typeof v === 'number' || typeof v === 'boolean') out[k] = v;
+		}
+		return out;
+	};
+	const facts = keep(data, ['apiVersion', 'build']);
+	for (const [part, keys] of Object.entries(CAPABILITY_FACTS)) {
+		const kept = keep(data?.[part], keys);
+		if (Object.keys(kept).length) facts[part] = kept;
+	}
+	return facts;
+}
+
 /**
  * The config document as the game serves it, RCON password and all. For the worker and the edits
  * in this file that write the document back; what a caller is handed is the `config` action's
@@ -290,10 +330,21 @@ export async function liveReservedIds(c: WardogsClient): Promise<string[] | null
 	}
 }
 
-/** The live route first (unless the caller knows there is none), the document otherwise. */
+/** Whether the build takes a reserved slot by the live route; one too old to say is asked by trying. */
+async function takesReserved(c: WardogsClient): Promise<boolean> {
+	const caps = (await servedOnly(ACTIONS.capabilities.run(c, {}))) as {
+		features: { reservedSlots: boolean };
+	} | null;
+	return caps?.features.reservedSlots ?? true;
+}
+
+/**
+ * The live route where the build takes one SteamID by it, the document otherwise. `viaConfig` is a
+ * caller's word for which (the list sync, the slots page); without it the build is asked.
+ */
 async function editReserved(c: WardogsClient, p: any, op: 'add' | 'remove'): Promise<unknown> {
 	const id = steamId(p.steamId);
-	if (!p.viaConfig) {
+	if (p.viaConfig === undefined ? await takesReserved(c) : !p.viaConfig) {
 		try {
 			return op === 'add'
 				? await c.json('POST', '/v1/reserved-slots', { steamId: id })
@@ -436,18 +487,27 @@ export const ACTIONS: Record<string, ActionDef> = {
 		mutating: false,
 		run: async (c) => {
 			const data = await c.json('GET', '/v1/capabilities');
-			const norm = (r: unknown) =>
-				String(r)
+			const listed = (Array.isArray(data.routes) ? data.routes : []).filter(
+				(r: unknown): r is string => typeof r === 'string'
+			);
+			const routes = listed.map((r: string) =>
+				r
 					.trim()
 					.replace(/\{[^}]*\}|:[^/\s]+/g, '*')
-					.replace(/\s+/g, ' ');
-			const routes = (data.routes || []).map(norm);
+					.replace(/\s+/g, ' ')
+			);
 			return {
-				routes: data.routes || [],
+				routes: listed,
 				features: {
 					changeTeam: routes.includes('PATCH /v1/players/*'),
 					configDocument: routes.includes('PUT /v1/config') && !!data.config?.writable,
-					reservedSlots: routes.includes('POST /v1/reserved-slots'),
+					// One SteamID a request. From 0.3.3 the path takes a list of them in another body and
+					// refuses the one ("playerIds is required"), with a route to remove a list beside it.
+					// Its answer to a list has not been seen, so there the slots go through the document,
+					// as on every live build before it.
+					reservedSlots:
+						routes.includes('POST /v1/reserved-slots') &&
+						!routes.includes('POST /v1/reserved-slots/remove'),
 					rotationEdit:
 						routes.includes('POST /v1/rotation/entries') &&
 						routes.includes('POST /v1/rotation/entries/*/move'),
@@ -457,9 +517,10 @@ export const ACTIONS: Record<string, ActionDef> = {
 					chat:
 						routes.includes('GET /v1/chat') &&
 						routes.includes('GET /v1/chat/terms') &&
-						routes.includes('POST /v1/chat/terms')
+						routes.includes('POST /v1/chat/terms'),
+					feed: routes.includes('GET /v1/feed')
 				},
-				raw: data
+				raw: capabilityFacts(data)
 			};
 		}
 	},
@@ -530,22 +591,37 @@ export const ACTIONS: Record<string, ActionDef> = {
 			if (!p.map) {
 				return { experiences: all };
 			}
+			const map = str(p.map, 100);
 			const names = new Map(all.map((e: any) => [e.id, e.display]));
-			const ids =
-				(await c.json('GET', `/v1/catalog/maps/${encodeURIComponent(str(p.map, 100))}/experiences`))
-					.experiences || [];
-			return { experiences: ids.map((id: string) => ({ id, display: names.get(id) || id })) };
+			const own = await servedOnly(
+				c.json('GET', `/v1/catalog/maps/${encodeURIComponent(map)}/experiences`)
+			);
+			// No list per map on this build (0.3.3 took it away): the whole list, less what is named
+			// for other maps, as the official console does.
+			if (!own) return { experiences: experiencesOn(map, all) };
+			return {
+				experiences: (own.experiences || []).map((id: string) => ({
+					id,
+					display: names.get(id) || id
+				}))
+			};
 		}
 	},
+	// A build that does not list a map's control zones has none to pick from.
 	alternators: {
 		cap: 'server.view',
 		mutating: false,
-		run: async (c, p) => ({
-			alternators: (
-				(await c.json('GET', `/v1/catalog/maps/${encodeURIComponent(str(p.map, 100))}/alternators`))
-					.alternators || []
-			).map((a: any) => ({ tag: a.tag, display: a.displayName || a.tag }))
-		})
+		run: async (c, p) => {
+			const d = await servedOnly(
+				c.json('GET', `/v1/catalog/maps/${encodeURIComponent(str(p.map, 100))}/alternators`)
+			);
+			return {
+				alternators: (d?.alternators || []).map((a: any) => ({
+					tag: a.tag,
+					display: a.displayName || a.tag
+				}))
+			};
+		}
 	},
 	catalog: {
 		cap: 'server.view',
@@ -899,8 +975,8 @@ export const ACTIONS: Record<string, ActionDef> = {
 		target: (p) => str(p.steamId, 32),
 		run: (c, p) => c.json('DELETE', `/v1/bans/${steamId(p.steamId)}`)
 	},
-	// Both fall back to the config document on builds without the routes; `viaConfig: true` skips
-	// the attempt when the caller already knows (the org list sync, the slots page).
+	// Both go through the config document on builds without the routes; `viaConfig` says which when
+	// the caller already knows (the org list sync, the slots page).
 	reservedAdd: {
 		cap: 'slots.manage',
 		mutating: true,
@@ -1041,6 +1117,13 @@ export const ACTIONS: Record<string, ActionDef> = {
 					403,
 					"The config document is not served through raw: use the 'config', 'configValidate' and 'configApply' actions.",
 					'use_config_actions'
+				);
+			// Since 0.3.3 it lists every setting of that document with its value.
+			if (/^\/v1\/capabilities(?![a-z0-9_-])/i.test(route))
+				throw new ApiError(
+					403,
+					"What a build serves is not read through raw: use the 'capabilities' action.",
+					'use_capabilities'
 				);
 			// Players' chat is read with its own capability and never by a key, and its terms are the
 			// organisation's owners' to accept: neither is to be had by the back door.

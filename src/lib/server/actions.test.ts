@@ -111,7 +111,8 @@ test('capabilities reads the live build CL-499480 route list into feature flags'
 		rotationSave: false,
 		liveSettings: false,
 		serverId: false,
-		chat: false
+		chat: false,
+		feed: false
 	});
 });
 
@@ -160,7 +161,8 @@ test('capabilities keeps every flag on for a build that serves the full console 
 		'GET /v1/server-id',
 		'GET /v1/chat',
 		'GET /v1/chat/terms',
-		'POST /v1/chat/terms'
+		'POST /v1/chat/terms',
+		'GET /v1/feed'
 	];
 	const client: any = { json: async () => ({ routes: full, config: { writable: true } }) };
 	const r: any = await ACTIONS.capabilities.run(client, {});
@@ -174,12 +176,171 @@ test('capabilities keeps every flag on for a build that serves the full console 
 	}
 });
 
+// Builds from 0.3.3 (2026-12-10) describe themselves in this document: every setting of the config
+// file with its value now, beside the routes. That is the config document by another name, and the
+// game's word that a value is masked is not the panel's to rely on.
+const DESCRIBED = {
+	apiVersion: '1',
+	build: '++Wardogs+Live-CL-548173',
+	auth: { scheme: 'bearer', header: 'Authorization', maxAttemptsPerMinute: 5, cooldownSeconds: 60 },
+	limits: { maxBodyBytes: 65536, maxRequestsPerMinutePerIp: 600, note: { password: 'hunter2' } },
+	config: { writable: true, document: '/v1/config', edit: '/v1/config', text: 'Password=hunter2' },
+	routes: [...LIVE_ROUTES, 'PATCH /v1/config', 'GET /v1/feed', 7, null],
+	settings: [
+		{ id: 'WDRCONSettings.Password', key: 'Password', masked: true, value: 'hunter2' },
+		{
+			id: 'WDRCONSettings.EventFeedEndpoints',
+			value: '(Url="https://x.example",Token="wkf_live")'
+		},
+		{ id: 'WDGameSession.ServerPassword', key: 'ServerPassword', value: 'letmein' }
+	],
+	endpoints: [{ method: 'GET', path: '/v1/status', description: 'Status.' }],
+	panels: [{ id: 'PlayerList', route: 'GET /v1/players' }],
+	errors: [{ status: 401, code: 'credential_invalid', description: 'Wrong password hunter2.' }]
+};
+
+test('capabilities passes on what the build is, never the settings it lists with their values', async () => {
+	const client: any = { json: async () => structuredClone(DESCRIBED) };
+	const r: any = await ACTIONS.capabilities.run(client, {});
+	const told = JSON.stringify(r);
+	for (const secret of ['hunter2', 'wkf_live', 'letmein', 'x.example'])
+		expect(told).not.toContain(secret);
+	expect(r.raw).toEqual({
+		apiVersion: '1',
+		build: '++Wardogs+Live-CL-548173',
+		auth: {
+			scheme: 'bearer',
+			header: 'Authorization',
+			maxAttemptsPerMinute: 5,
+			cooldownSeconds: 60
+		},
+		limits: { maxBodyBytes: 65536, maxRequestsPerMinutePerIp: 600 },
+		config: { writable: true, document: '/v1/config', edit: '/v1/config' }
+	});
+	// the routes are the game's own list, kept to what can be one
+	expect(r.routes).toEqual([...LIVE_ROUTES, 'PATCH /v1/config', 'GET /v1/feed']);
+	expect(r.features.configDocument).toBe(true);
+	// an answer that is no such document has no routes and no features, and does not throw
+	for (const odd of [{}, { routes: 'GET /v1/status' }, { auth: 'none', limits: null, config: 3 }]) {
+		const empty: any = await ACTIONS.capabilities.run({ json: async () => odd } as any, {});
+		expect(empty.routes).toEqual([]);
+		expect(empty.raw).toEqual({});
+		expect(Object.values(empty.features).some(Boolean)).toBe(false);
+	}
+});
+
+test('raw does not serve the capabilities document, which lists the settings, however it is spelt', async () => {
+	const calls: string[] = [];
+	const client: any = {
+		raw: async (method: string, path: string) => {
+			calls.push(`${method} ${path}`);
+			return { status: 200, statusText: 'OK', headers: {}, text: JSON.stringify(DESCRIBED) };
+		}
+	};
+	for (const path of [
+		'/v1/capabilities',
+		'/v1/capabilities?detail=full',
+		'/v1/Capabilities',
+		'/v1/capabilities.',
+		'/v1/capabilities/',
+		'/v1/capabilities/settings',
+		'/v1/x/../capabilities',
+		'//v1//capabilities'
+	])
+		for (const method of ['GET', 'POST'])
+			await expect(ACTIONS.raw.run(client, { method, path })).rejects.toMatchObject({
+				status: expect.any(Number)
+			});
+	await expect(
+		ACTIONS.raw.run(client, { method: 'GET', path: '/v1/capabilities' })
+	).rejects.toMatchObject({ status: 403, code: 'use_capabilities' });
+	expect(calls).toEqual([]);
+});
+
+// Since 0.3.3 (2026-12-10) the game has no list of game modes per map: the route answers 404 "No
+// such endpoint.", and every map picker stood empty. The official console falls back to the whole
+// list, less the modes named for other maps, and takes a missing list of control zones as none.
+function catalogClient(missing: RegExp) {
+	const calls: string[] = [];
+	const client: any = {
+		json: async (method: string, path: string) => {
+			calls.push(`${method} ${path}`);
+			if (missing.test(path))
+				throw new GameError(404, `This server build does not serve ${method} ${path}.`, 'no_route');
+			if (path === '/v1/catalog/experiences')
+				return {
+					experiences: [
+						{ id: 'Detroit_KOTH_01', displayName: 'Detroit KOTH 01' },
+						{ id: 'Bakurani_KOTH_02', displayName: 'Bakurani KOTH 02' },
+						{ id: 'KOTH_InfantryOnly', displayName: 'KOTH InfantryOnly' }
+					]
+				};
+			if (path.endsWith('/experiences'))
+				return { map: 'Kavkazi', experiences: ['Bakurani_KOTH_01', 'KOTH_InfantryOnly'], count: 2 };
+			if (path.endsWith('/alternators'))
+				return { alternators: [{ index: 0, tag: 'ZoneAlternator.X', displayName: 'X' }] };
+			throw new Error(`unexpected ${method} ${path}`);
+		}
+	};
+	return { client, calls };
+}
+
+test('experiences for a map: the game’s own list for it where the build has one', async () => {
+	const f = catalogClient(/^$/);
+	expect(await ACTIONS.experiences.run(f.client, { map: 'Kavkazi' })).toEqual({
+		experiences: [
+			{ id: 'Bakurani_KOTH_01', display: 'Bakurani_KOTH_01' },
+			{ id: 'KOTH_InfantryOnly', display: 'KOTH InfantryOnly' }
+		]
+	});
+	expect(f.calls).toEqual([
+		'GET /v1/catalog/experiences',
+		'GET /v1/catalog/maps/Kavkazi/experiences'
+	]);
+});
+
+test('experiences for a map on a build without that list: the whole list, less other maps’ modes', async () => {
+	const f = catalogClient(/maps\/.*\/experiences$/);
+	expect(await ACTIONS.experiences.run(f.client, { map: 'Kavkazi' })).toEqual({
+		experiences: [
+			{ id: 'Bakurani_KOTH_02', display: 'Bakurani KOTH 02' },
+			{ id: 'KOTH_InfantryOnly', display: 'KOTH InfantryOnly' }
+		]
+	});
+	// asked for no map, it is every one of them, as before
+	expect(((await ACTIONS.experiences.run(f.client, {})) as any).experiences).toHaveLength(3);
+});
+
+test('control zones on a build that does not list them: none, and any other failure is told', async () => {
+	const f = catalogClient(/alternators$/);
+	expect(await ACTIONS.alternators.run(f.client, { map: 'Kavkazi' })).toEqual({ alternators: [] });
+	expect(await ACTIONS.alternators.run(catalogClient(/^$/).client, { map: 'Kavkazi' })).toEqual({
+		alternators: [{ tag: 'ZoneAlternator.X', display: 'X' }]
+	});
+	// a map the server does not know, or a server that is down, is not a missing route
+	for (const err of [
+		new GameError(404, 'Unknown map.', 'map_not_found'),
+		new GameError(502, 'Could not reach the game server.', 'unreachable')
+	]) {
+		const failing: any = {
+			json: async (_m: string, path: string) => {
+				if (path === '/v1/catalog/experiences') return { experiences: [] };
+				throw err;
+			}
+		};
+		await expect(ACTIONS.experiences.run(failing, { map: 'Nowhere' })).rejects.toBe(err);
+		await expect(ACTIONS.alternators.run(failing, { map: 'Nowhere' })).rejects.toBe(err);
+	}
+});
+
 // Reserved slots: the live route when the build serves it, the DefaultReservedPlayerIds array of
 // the config document when it does not (live builds CL-499480 and CL-501228). The fake records
 // every call as "METHOD path" (json) or "METHOD path revision" (configCall).
 const SESSION = '[/Script/WDGame.WDGameSession]';
 function reservedClient(opts: {
 	route: boolean;
+	/** 0.3.3 on: the route is there and takes a list (`playerIds`), with `/remove` beside it */
+	lists?: boolean;
 	text: string;
 	writable?: boolean;
 	conflicts?: number;
@@ -192,10 +353,23 @@ function reservedClient(opts: {
 	let rev = 1;
 	let conflicts = opts.conflicts ?? 0;
 	const client: any = {
-		json: async (method: string, path: string) => {
+		json: async (method: string, path: string, body?: any) => {
 			calls.push(`${method} ${path}`);
+			if (path === '/v1/capabilities')
+				return {
+					config: { writable: opts.writable ?? true },
+					routes: [
+						...LIVE_ROUTES,
+						...(opts.route || opts.lists
+							? ['POST /v1/reserved-slots', 'DELETE /v1/reserved-slots/{steamId}']
+							: []),
+						...(opts.lists ? ['POST /v1/reserved-slots/remove', 'PATCH /v1/config'] : [])
+					]
+				};
 			if (path.startsWith('/v1/reserved-slots')) {
 				if (method === 'GET' && opts.live) return { reservedSlots: opts.live };
+				if (opts.lists && method === 'POST' && !Array.isArray(body?.playerIds))
+					throw new GameError(400, 'Error: playerIds is required.', 'missing_input');
 				if (opts.routeError) throw opts.routeError;
 				if (!opts.route)
 					throw new GameError(404, 'This server build does not serve it.', 'no_route');
@@ -240,8 +414,38 @@ const ID = '76561198000000123';
 test('reservedAdd uses the live route when the build serves it', async () => {
 	const f = reservedClient({ route: true, text: `${SESSION}\n` });
 	const r: any = await ACTIONS.reservedAdd.run(f.client, { steamId: ID });
-	expect(f.calls).toEqual(['POST /v1/reserved-slots']);
+	expect(f.calls).toEqual(['GET /v1/capabilities', 'POST /v1/reserved-slots']);
 	expect(r.via).toBeUndefined();
+	// a caller that knows the route is there is not made to ask again for each id
+	f.calls.length = 0;
+	await ACTIONS.reservedRemove.run(f.client, { steamId: ID, viaConfig: false });
+	expect(f.calls).toEqual([`DELETE /v1/reserved-slots/${ID}`]);
+});
+
+// 0.3.3 (CL-548173, 2026-12-10) serves the same path with another body: a list of ids, as the
+// official console's reference has it. One SteamID sent the old way is refused ("playerIds is
+// required"), and so was every slot the panel placed; until the new routes' answer to a list has
+// been seen, slots go into the document.
+test('a build whose reserved-slot route takes a list gets its slots through the document', async () => {
+	const f = reservedClient({ route: true, lists: true, text: `${SESSION}\n`, live: [] });
+	const { features } = (await ACTIONS.capabilities.run(f.client, {})) as any;
+	expect(features.reservedSlots).toBe(false);
+	expect(features.configDocument).toBe(true);
+	f.calls.length = 0;
+	const added: any = await ACTIONS.reservedAdd.run(f.client, { steamId: ID });
+	expect(f.calls).toEqual([
+		'GET /v1/capabilities',
+		'GET /v1/config',
+		'PUT /v1/config r1',
+		'GET /v1/reserved-slots'
+	]);
+	expect(added.via).toBe('config');
+	expect(f.text()).toContain(`.DefaultReservedPlayerIds=${ID}`);
+	f.calls.length = 0;
+	const gone: any = await ACTIONS.reservedRemove.run(f.client, { steamId: ID });
+	expect(f.calls.filter((c) => /^(POST|DELETE)/.test(c))).toEqual([]);
+	expect(gone.via).toBe('config');
+	expect(f.text()).not.toContain(ID);
 });
 
 test('reservedAdd falls back to the document on no_route and writes only that key', async () => {
@@ -251,7 +455,7 @@ test('reservedAdd falls back to the document on no_route and writes only that ke
 	});
 	const r: any = await ACTIONS.reservedAdd.run(f.client, { steamId: ID });
 	expect(f.calls).toEqual([
-		'POST /v1/reserved-slots',
+		'GET /v1/capabilities',
 		'GET /v1/config',
 		'PUT /v1/config r1',
 		'GET /v1/reserved-slots'
@@ -379,7 +583,7 @@ test('a read-only document and a real route error are reported, not worked aroun
 	await expect(ACTIONS.reservedAdd.run(f.client, { steamId: ID })).rejects.toMatchObject({
 		status: 401
 	});
-	expect(f.calls).toEqual(['POST /v1/reserved-slots']);
+	expect(f.calls).toEqual(['GET /v1/capabilities', 'POST /v1/reserved-slots']);
 });
 
 test('config takes the revision from the body, or from the ETag when the body lacks it', async () => {
