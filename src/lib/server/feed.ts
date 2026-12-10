@@ -204,6 +204,19 @@ const DEDUPE_WINDOW_MS = 24 * 3600_000;
 const storedState = new Map<string, string>();
 const stateKey = (instanceId: string, s: ParsedState) => `${instanceId}|${s.state}|${s.matchId}`;
 
+/**
+ * The kills this process could not read, each shape logged once: a game update that renames a kill's
+ * fields shows here, where otherwise the feed looks alive and no kill comes of it. Field names and
+ * kinds only (killShape). Whoever holds a feed token chooses what they post, so a few shapes at most.
+ */
+const unreadTold = new Set<string>();
+const MAX_UNREAD_TOLD = 10;
+function tellUnread(shape: string): void {
+	if (unreadTold.has(shape) || unreadTold.size >= MAX_UNREAD_TOLD) return;
+	unreadTold.add(shape);
+	console.warn(`[warcon] kill feed: kills that cannot be read, their fields: ${shape}`);
+}
+
 /** The events not stored yet, each once. */
 function unseen<T extends { eventId: string }>(events: T[], seen: Set<string>): T[] {
 	const once = new Set<string>();
@@ -266,6 +279,7 @@ export async function ingestBatch(
 	} catch (err) {
 		throw new ApiError(400, err instanceof Error ? err.message : 'Malformed batch.');
 	}
+	if (batch.unread) tellUnread(batch.unread);
 	let fresh: ParsedKill[] = batch.kills;
 	let states: ParsedState[] = [];
 	let ends: ParsedEnd[] = [];

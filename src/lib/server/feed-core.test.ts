@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
 	isTeamKill,
+	killShape,
 	parseBatch,
 	parseEnd,
 	parseFeedBearer,
@@ -148,11 +149,159 @@ describe('parseKill', () => {
 		expect(parseKill(null)).toBeNull();
 	});
 
+	test('an id longer than a SteamID is none, never one cut from it', () => {
+		// a PSN account id has 19 digits
+		const long = '7656119800000000199';
+		expect(parseKill({ ...killed, killerSteamId: long })).toMatchObject({
+			killerSteamId: null,
+			killerName: null,
+			victimSteamId: killed.victimSteamId
+		});
+		expect(parseKill({ ...killed, victimSteamId: long })).toBeNull();
+	});
+
 	test('a malformed killer id means an unknown killer, not a refused event', () => {
 		expect(parseKill({ ...killed, killerSteamId: 'bot' })).toMatchObject({
 			killerSteamId: null,
 			killerName: null
 		});
+	});
+});
+
+// A kill as build CL-548173 (0.3.3) posts it since 2026-12-10, names and ids changed: the kill's own
+// fields under scrambled names, the same on every server, the rest as it was, and `teamkill`.
+const scrambled = {
+	eventId: killed.eventId,
+	type: 'killed',
+	eventTime: killed.eventTime,
+	matchId: killed.matchId,
+	mapName: 'Kavkazi',
+	_aaaakbmbgldlnphkmpecg: 'Alpha',
+	_aaaaiadgbafgpbbnioimn: '-ab0d-3ff278214bfe',
+	_aaaangoabmnmbgfnlmogj: '76561198000000001',
+	_aaaakmcpaghopdhbaipfe: 'Bravo',
+	_aaaaihpmchabnekkojopa: '-bd87-743445a0467b',
+	_aaaannjnonkfkpaboncip: '76561198000000002',
+	_aaaanniikgomppmofgaap: 'Valkyra',
+	_aaaanicbomeoabfjemlkn: 'Lonestar',
+	teamkill: false,
+	_aaaafpjmchpgonokionhp: 'Id.Item.AK74M',
+	distance: killed.distance,
+	contextTags: killed.contextTags
+};
+
+describe('a kill under the scrambled names of 0.3.3', () => {
+	test('reads as the same kill, the killer the killer and the victim the victim', () => {
+		expect(parseKill(scrambled)).toEqual(parseKill(killed));
+		expect(parseBatch(batch([scrambled, killed]))).toMatchObject({ skipped: 0, unread: null });
+	});
+
+	test('goes by the names, not by the order the fields come in', () => {
+		const backwards = Object.fromEntries(Object.entries(scrambled).reverse());
+		expect(Object.keys(backwards)[0]).toBe('contextTags');
+		expect(parseKill(backwards)).toEqual(parseKill(killed));
+	});
+
+	test('a player who goes by seventeen digits is not taken for someone else’s SteamID', () => {
+		// seen live: one killer and one victim of the first forty-two
+		const k = parseKill({
+			...scrambled,
+			_aaaakbmbgldlnphkmpecg: '76561198000000777',
+			_aaaakmcpaghopdhbaipfe: '76561198000000888'
+		});
+		expect(k).toMatchObject({
+			killerSteamId: '76561198000000001',
+			killerName: '76561198000000777',
+			victimSteamId: '76561198000000002',
+			victimName: '76561198000000888'
+		});
+	});
+
+	test('a death with no killer has none', () => {
+		const {
+			_aaaakbmbgldlnphkmpecg: _n,
+			_aaaaiadgbafgpbbnioimn: _i,
+			_aaaangoabmnmbgfnlmogj: _s,
+			_aaaanniikgomppmofgaap: _f,
+			_aaaafpjmchpgonokionhp: _c,
+			distance: _d,
+			teamkill: _t,
+			...alone
+		} = scrambled;
+		void [_n, _i, _s, _f, _c, _d, _t];
+		expect(parseKill({ ...alone, contextTags: ['Meta.PlayerKillFlag.Player.Suicide'] })).toEqual({
+			...parseKill(killed)!,
+			killerSteamId: null,
+			killerName: null,
+			cause: null,
+			distanceM: null,
+			headshot: false,
+			suicide: true
+		});
+	});
+
+	test('the real names win wherever the game sends them', () => {
+		const both = {
+			...scrambled,
+			killerName: 'Charlie',
+			killerSteamId: '76561198000000003',
+			victimName: 'Delta',
+			victimSteamId: '76561198000000004',
+			cause: 'Id.Item.M9'
+		};
+		expect(parseKill(both)).toMatchObject({
+			killerName: 'Charlie',
+			killerSteamId: '76561198000000003',
+			victimName: 'Delta',
+			victimSteamId: '76561198000000004',
+			cause: 'Id.Item.M9'
+		});
+	});
+
+	// The next build may scramble them otherwise. Nothing is guessed then: a kill laid on the wrong
+	// player gets them kicked. The kill is skipped and its fields are told, so the names can be read.
+	test('names it does not know are skipped, and told by field and kind without a value', () => {
+		const unknown = Object.fromEntries(
+			Object.entries(scrambled).map(([k, v]) => [k.replace('_aaaa', '_bbbb'), v])
+		);
+		expect(parseKill(unknown)).toBeNull();
+		const b = parseBatch(batch([unknown, { ...unknown, distance: 'far' }]));
+		expect(b).toMatchObject({ kills: [], skipped: 2 });
+		expect(b.unread).toBe(
+			'eventId text, type text, eventTime number, matchId text, mapName text, ' +
+				'_bbbbkbmbgldlnphkmpecg text, _bbbbiadgbafgpbbnioimn text, _bbbbngoabmnmbgfnlmogj 17 digits, ' +
+				'_bbbbkmcpaghopdhbaipfe text, _bbbbihpmchabnekkojopa text, _bbbbnnjnonkfkpaboncip 17 digits, ' +
+				'_bbbbnniikgomppmofgaap text, _bbbbnicbomeoabfjemlkn text, teamkill boolean, ' +
+				'_bbbbfpjmchpgonokionhp text, distance number, contextTags list'
+		);
+	});
+
+	test('only a kill is told: not chat, a join, or an event of a type not known', () => {
+		const said = { eventId: 'x', playerName: 'Alpha', text: 'push the hill', rawText: 'push' };
+		const b = parseBatch(
+			batch([
+				{ ...said, type: 'chat_message' },
+				{ ...said, type: 'player_chat' },
+				joined,
+				'killed',
+				null
+			])
+		);
+		expect(b).toMatchObject({ other: 1, skipped: 4, unread: null });
+	});
+
+	test('what is told is bounded and plain, whatever is posted', () => {
+		const odd = {
+			type: 'killed',
+			['x'.repeat(500)]: 'v',
+			'a\nb": {evil}': { deep: 'Alpha' },
+			...Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`k${i}`, null]))
+		};
+		const told = killShape(odd);
+		expect(told.length).toBeLessThan(2500);
+		expect(told).toMatch(/^[A-Za-z0-9_?, ]+$/);
+		expect(told).not.toContain('Alpha');
+		expect(told.split(', ')).toHaveLength(40);
 	});
 });
 
