@@ -169,16 +169,14 @@ export class WardogsClient {
 		return (parsed ?? {}) as T;
 	}
 
-	// Config document routes: the document as text/plain (POST /v1/config/validate, PUT /v1/config)
-	// and edits of it as JSON (PATCH /v1/config, from 0.3.3; config-edits.ts).
+	// text/plain config document routes (POST /v1/config/validate, PUT /v1/config).
 	async configCall(
 		method: string,
 		path: string,
 		text: string,
-		revision?: string,
-		contentType: 'text/plain' | 'application/json' = 'text/plain'
+		revision?: string
 	): Promise<{ status: number; body: any; etag: string }> {
-		const headers: Record<string, string> = { 'Content-Type': contentType };
+		const headers: Record<string, string> = { 'Content-Type': 'text/plain' };
 		if (revision) {
 			headers['If-Match'] = `"${revision}"`;
 		}

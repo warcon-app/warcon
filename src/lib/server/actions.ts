@@ -5,7 +5,6 @@ import type { Capability } from '../capabilities';
 import { ApiError, int, str } from './http';
 import { gamePath } from './hostpolicy';
 import { classifyGameError, etagOf, GameError, parseJson, WardogsClient } from './rcon';
-import { canEdit, fitsWhole, MAX_BODY_BYTES, writeConfig, type ConfigAnswer } from './config-edits';
 import { field, named, noteStrange } from './renamed';
 import { giveRate, takeRate } from './ratelimit';
 import { steamIdRefusal } from './steam';
@@ -213,6 +212,21 @@ function capabilityFacts(data: any): Record<string, unknown> {
 }
 
 /**
+ * Whether the settings a build lists (0.3.3 on) have one RCON may change: pinned by a launch switch,
+ * kept to the file or of a part of the game that is not loaded, and it may not.
+ */
+const mayChange = (settings: unknown, section: string, key: string): boolean =>
+	(Array.isArray(settings) ? settings : []).some(
+		(s) =>
+			s?.section === section &&
+			s.key === key &&
+			s.editableInRcon === true &&
+			s.fileOnly !== true &&
+			!s.lockedBy &&
+			s.available !== false
+	);
+
+/**
  * The config document as the game serves it, RCON password and all. For the worker and the edits
  * in this file that write the document back; what a caller is handed is the `config` action's
  * answer, which hides the credentials.
@@ -260,21 +274,6 @@ async function withSecrets(c: WardogsClient, text: unknown): Promise<string> {
 }
 
 /**
- * An edited document past what the game takes whole: what it changes in the one the server has,
- * which must be the revision it was edited from unless the caller names none (a forced apply).
- */
-async function applyLarge(
-	c: WardogsClient,
-	text: string,
-	revision: string | undefined
-): Promise<ConfigAnswer> {
-	const doc = await readConfig(c);
-	if (!revision || revision === doc.revision) return writeConfig(c, doc, text);
-	const message = 'The config changed on the server since it was loaded.';
-	return { status: 412, body: { error: { code: 'revision_mismatch', message } }, etag: '' };
-}
-
-/**
  * Reserved slots on a build without the live routes (CL-499480 and CL-501228 alike), the way the
  * official console does it: the DefaultReservedPlayerIds array of the config document, edited with
  * the smallest possible change and applied against the revision that was read. Bounded to that one
@@ -307,7 +306,12 @@ async function reservedViaConfig(
 			throw new GameError(404, `SteamId ${id} has no reserved slot.`, 'reserved_not_found');
 		}
 		const next = op === 'add' ? [...ids, id] : ids.filter((x) => x !== id);
-		const { status, body, etag } = await writeConfig(c, doc, reservedIntoText(doc.text, next));
+		const { status, body, etag } = await c.configCall(
+			'PUT',
+			'/v1/config',
+			reservedIntoText(doc.text, next),
+			doc.revision
+		);
 		const r = configResult(status, body, etag);
 		if (r.ok) {
 			// Say what actually happened: the document is written, but the running server may not
@@ -549,7 +553,11 @@ export const ACTIONS: Record<string, ActionDef> = {
 						routes.includes('GET /v1/chat/terms') &&
 						routes.includes('POST /v1/chat/terms'),
 					feed: routes.includes('GET /v1/feed'),
-					queueTiers: canEdit(data, S_SESSION, QUEUE_KEY)
+					// Tiers of the join queue are no route but a setting, written with the document.
+					queueTiers:
+						routes.includes('PUT /v1/config') &&
+						!!data.config?.writable &&
+						mayChange(data.settings, S_SESSION, QUEUE_KEY)
 				},
 				raw: capabilityFacts(data)
 			};
@@ -1073,12 +1081,6 @@ export const ACTIONS: Record<string, ActionDef> = {
 		audit: (p) => ({ text: fingerprint(p.text) }),
 		run: async (c, p) => {
 			const text = await withSecrets(c, p.text);
-			if (!fitsWhole(text))
-				throw new ApiError(
-					413,
-					`The game checks at most ${MAX_BODY_BYTES / 1024} KB at once and this file is longer. Applying it sends only the settings that changed, where the server's build takes that.`,
-					'document_too_large'
-				);
 			const { status, body, etag } = await c.configCall('POST', '/v1/config/validate', text);
 			return hideSecretValues(configResult(status, body, etag), text);
 		}
@@ -1104,10 +1106,12 @@ export const ACTIONS: Record<string, ActionDef> = {
 			}
 			const path = '/v1/config' + (query.length ? `?${query.join('&')}` : '');
 			const text = await withSecrets(c, p.text);
-			const revision = str(p.revision, 100) || undefined;
-			const { status, body, etag } = fitsWhole(text)
-				? await c.configCall('PUT', path, text, revision)
-				: await applyLarge(c, text, p.force ? undefined : revision);
+			const { status, body, etag } = await c.configCall(
+				'PUT',
+				path,
+				text,
+				str(p.revision, 100) || undefined
+			);
 			const answered = configResult(status, body, etag);
 			// A conflict is told as the lines that differ, and the live side of one may be a
 			// credential this document never held.

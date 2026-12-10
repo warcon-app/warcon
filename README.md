@@ -895,11 +895,10 @@ applied once the document holds it. The rules that spare reserved slots (Kick on
 filter, Name change watch, High ping kick) and the Seeding reward's check for a slot already held go
 by the document too: a slot given in the panel counts at once, and one withdrawn stops counting,
 without waiting for the restart. The listener takes a request of 64 KB at most, roughly a
-thousand reserved players on top of a typical file. Past that the panel sends only the slots that
-changed, which builds from 0.3.3 take. On an older build a slot that would not fit waits, marked
-failed with "The server's config document is full", and goes in when there is room: removals
-always go in, and a server's own slots go in before the organisation's, then its groups', and
-members' slots last. A
+thousand reserved players on top of a typical file: a slot that would not fit waits, marked
+failed with "The server's config document is full", and goes in when there is room. Removals
+always go in; a server's own slots go in before the organisation's, then its groups', and members'
+slots last. A
 failure is shown and recorded as a short reason of the panel's (unreachable, refused by the server
 with its status, read-only document), never the game's own words. Every run that changes something, or fails,
 is in the audit trail under `system` as `lists.sync`, and reaches Discord webhooks that mirror
@@ -972,12 +971,14 @@ alone, whatever a group of theirs gives, as a slot placed outside the panel is. 
 on, the organisation's owners are offered those players under **Review and import**: the ones they
 pick go into the group and have its tier from then on.
 
-The game takes at most 10,000 players a server, those given outside the panel included. When more are
-wanted than there is room for, the better tiers go in first and the others are marked failed, with
-the reason, until there is room; nobody already in is taken out for them. A server on an older
-build has no tiers: the group's players wait there, the page says _This server takes no queue
-priority_, and they get theirs at the first sync after it updates. After each change the panel reads
-the server's list back, so a tier it did not keep is marked failed too.
+Tiers are part of the server's config file, which the panel writes whole and the game takes up to
+64 KB of. That is room for some 700 players beside a long rotation, fewer beside a long reserved list,
+and the last 8 KB of it are left for reserved slots. When more are wanted, the better tiers go in
+first and the others are marked failed, with the reason, until there is room; nobody already in is
+taken out for them. A server on an older build has no tiers: the group's players wait there, the page
+says _This server takes no queue priority_, and they get theirs at the first sync after it updates.
+After each change the panel reads the server's list back, so a tier it did not keep is marked failed
+too.
 
 ### Automation (triggers)
 
@@ -1952,12 +1953,7 @@ game's (a 401 or a 5xx from it becomes a 502), and `error` carries the game's `c
 `reason` at 200; rotation indexes count from 0. A SteamID goes as a string: as a JSON number it
 loses its last digits, so it is refused.
 
-A config `text` over 64 KB is more than the game takes at once. `configApply` then sends only the
-settings that differ from the server's document, which builds from 0.3.3 take. On an older build, or
-when the change is not such a setting (a comment, the RCON password, a line taken out), it answers
-413 `document_too_large` and why, and nothing is sent. `configValidate` cannot check such a text and
-answers the same. The panel itself takes a request of 512 KB (`BODY_SIZE_LIMIT`), some 8,000 queue
-priorities in the file; a longer one is a 413 `too_large`.
+The panel takes a request of 512 KB at most (`BODY_SIZE_LIMIT`); a longer one is a 413 `too_large`.
 
 `whisperMany` reads who is on and whispers each of them in turn, so a faction means whoever is on
 it at that moment. It answers the SteamIDs in three lists: `sent`, `absent` (not on the server, or
@@ -2349,7 +2345,6 @@ src/lib/server/servers.ts      server records, reachability test, per-server gra
 src/lib/server/lists.ts        organisation ban and reserved-slot lists and each server's own reserved slots: entries, per-server standing, views
 src/lib/server/lists-plan.ts / lists-sync.ts   what to add or remove on a server (pure) / the per-server sync run and API fan-out
 src/lib/server/actions.ts      every panel action -> capability + /v1 call(s)
-src/lib/server/config-edits.ts a change to a game's config document: the whole file up to 64 KB, past that only what changed
 src/lib/queue-doc.ts           the join queue's tiers as the config document holds them (pure, tested)
 src/lib/server/rcon-run.ts     /api/servers/:id/rcon/:action dispatcher with audit rows
 src/lib/server/announce.ts     an announcement: one broadcast on several of an org's servers, each checked and audited

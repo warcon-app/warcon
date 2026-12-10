@@ -6,6 +6,7 @@ import {
 	isGone,
 	isListOn,
 	isUnreachable,
+	NO_ROOM,
 	planSync,
 	type DesiredEntry,
 	type PlanInput,
@@ -302,6 +303,42 @@ describe('tiers of the join queue', () => {
 			planSync(input({ desired: { queue: [tier('1', 1)] }, state: [{ ...failed, attemptedAt }] }));
 		expect(at(failed.attemptedAt!).adds).toEqual([]);
 		expect(at(new Date(now.getTime() - 6 * 60_000)).adds).toHaveLength(1);
+	});
+
+	test('of those there was no room for the best hundred are tried, the next once they are in', () => {
+		const id = (n: number) => String(1000 + n);
+		const ids = (from: number, to: number) =>
+			Array.from({ length: to - from }, (_, n) => id(from + n));
+		// 150 of tier 5, then 120 of tier 2; one nobody has tried yet, and one refused for a reason of
+		// its own
+		const [low, top] = [ids(0, 150), ids(200, 320)];
+		const wanted = [
+			...low.map((x) => tier(x, 5)),
+			...top.map((x) => tier(x, 2)),
+			tier('new', 5),
+			tier('refused', 5)
+		];
+		const failed = (error: string, minutes: number) => (steamId: string) =>
+			ours(steamId, { state: 'failed', error, attemptedAt: ago(minutes * 60_000) });
+		const tried = (tops: StateLike[], there: string[] = []) =>
+			planSync(
+				input({
+					desired: { queue: wanted },
+					observed: { queue: new Map(there.map((x) => [x, 2 as const])) },
+					state: [failed('x', 9)('refused'), ...low.map(failed(NO_ROOM, 9)), ...tops]
+				})
+			).adds.map((a) => a.steamId);
+		expect(tried(top.map(failed(NO_ROOM, 9)))).toEqual([...top.slice(0, 100), 'new', 'refused']);
+		// until those are due again nobody behind them is tried in their place
+		expect(tried(top.map(failed(NO_ROOM, 1)))).toEqual(['new', 'refused']);
+		// once they are in, the rest of their tier is next, and then the tier below
+		const [there, left] = [top.slice(0, 100), top.slice(100)];
+		expect(tried([...there.map((x) => ours(x)), ...left.map(failed(NO_ROOM, 9))], there)).toEqual([
+			...low.slice(0, 80),
+			...left,
+			'new',
+			'refused'
+		]);
 	});
 
 	test('a slot and a tier of one player are told apart', () => {

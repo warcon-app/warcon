@@ -15,11 +15,16 @@ import { banUid, renderBanMessage } from '$lib/ban-message';
 import { ApiError, forLog } from './http';
 import { writeAudit } from './audit';
 import { ACTIONS, configResult, liveReservedIds, readConfig } from './actions';
-import { takesEdits, writeConfig } from './config-edits';
 import { withServer, type Priority } from './dispatcher';
 import { classifyGameError, GameError, WardogsClient } from './rcon';
-import { S_SESSION } from '$lib/config-fields';
-import { isTier, MAX_QUEUE, queueFromText, queueIntoText, type Tier } from '$lib/queue-doc';
+import {
+	formatQueueEntry,
+	isTier,
+	QUEUE_KEY,
+	queueFromText,
+	queueIntoText,
+	type Tier
+} from '$lib/queue-doc';
 import { RESERVED_KEY, reservedFromText, reservedIntoText } from '$lib/reserved-doc';
 import {
 	listEntries,
@@ -43,6 +48,7 @@ import {
 	isAlreadyApplied,
 	isGone,
 	isUnreachable,
+	NO_ROOM,
 	planHasWork,
 	planSync,
 	PRIORITY,
@@ -538,8 +544,6 @@ export function syncPhrase(err: unknown): string {
 	if (code === 'revision_conflict')
 		return 'The config document kept changing during the write; it is tried again.';
 	if (code === 'bad_response') return 'The server did not answer as expected.';
-	if (code === 'document_too_large') return DOCUMENT_FULL;
-	if (code === 'not_listed') return 'The server did not find every entry to take off.';
 	if (err.status === 401 || err.status === 403) return 'The server refused the RCON password.';
 	if (err.status >= 500) return 'The server failed to answer.';
 	return `Refused by the server (${err.status}${/^[a-z_]{1,40}$/.test(code) ? `, ${code}` : ''}).`;
@@ -606,8 +610,7 @@ async function run(
 
 	// Tiers of the join queue are a setting of builds from 0.3.3. On one that takes none those wanted
 	// wait, and the server's line on the lists' page says so; a build not asked yet is asked below.
-	// What the panel put there while the build took them is still its own to take off: a long list
-	// left in the file would keep everything else from being written to it.
+	// What the panel put there while the build took them is still its own to take off.
 	let tiers = opts.features?.queueTiers ?? true;
 	const waiting = () => (!tiers && desired.queue.length ? NO_QUEUE_TIERS : '');
 	const planWith = ({ configured, queue }: Observed) => {
@@ -750,7 +753,6 @@ interface Outcome {
 
 const NO_QUEUE_TIERS =
 	'This server takes no queue priority: that needs game 0.3.3 and a config file the panel can change.';
-const QUEUE_FULL = `The server has ${MAX_QUEUE.toLocaleString('en')} queue priorities, the most the game takes.`;
 const NOT_KEPT = 'The server did not keep it.';
 const NO_RESERVED_ROUTES =
 	'This server build has no reserved-slot routes and its config document is not writable, so the panel cannot place reserved slots on it.';
@@ -854,6 +856,8 @@ async function oneByOne(client: WardogsClient, plan: SyncPlan, out: Outcome): Pr
  * the whole document goes in one; this much of it is left for the reserved list to grow into.
  */
 const DOCUMENT_BUDGET_BYTES = 65_536 - 2048;
+/** What tiers of the join queue may fill it to: the rest is for slots, which go ahead of every tier. */
+const QUEUE_BUDGET_BYTES = DOCUMENT_BUDGET_BYTES - 8192;
 const DOCUMENT_FULL = "The server's config document is full.";
 
 const bytes = (text: string): number => Buffer.byteLength(text, 'utf8');
@@ -883,14 +887,14 @@ export function fitting(text: string, kept: string[], adds: string[]): string[] 
  */
 async function rewrite(
 	client: WardogsClient,
-	change: (text: string) => string | null | Promise<string | null>
+	change: (text: string) => string | null
 ): Promise<boolean> {
 	for (let attempt = 0; ; attempt++) {
 		const doc = await readConfig(client);
 		if (!doc.writable) throw new GameError(400, 'The document is read-only.', 'config_readonly');
-		const text = await change(doc.text);
+		const text = change(doc.text);
 		if (text === null) return false;
-		const { status, body, etag } = await writeConfig(client, doc, text);
+		const { status, body, etag } = await client.configCall('PUT', '/v1/config', text, doc.revision);
 		const r = configResult(status, body, etag);
 		if (r.ok) return true;
 		if (!r.conflict) throw classifyGameError('PUT', '/v1/config', status, '', body);
@@ -913,25 +917,20 @@ function refusedAll(plan: SyncPlan, out: Outcome, err: unknown): void {
 /**
  * On a build that takes reserved slots through its config document: every slot that changes in one
  * write (see rewrite), then one look at the running list. An add already there and a removal
- * already gone change nothing. Removals always go in; so do adds where the build takes changes to
- * one setting, and elsewhere they go in by priority while the document stays within the budget,
- * and the rest wait as failed until there is room.
+ * already gone change nothing. Removals always go in; adds go in by priority while the document
+ * stays within the budget, and the rest wait as failed until there is room.
  */
 async function throughDocument(client: WardogsClient, plan: SyncPlan, out: Outcome): Promise<void> {
 	const adds = [...plan.adds].sort((a, b) => a.priority - b.priority);
 	const removing = new Set(plan.removes.map((r) => r.steamId));
 	let ids: string[] = [];
 	try {
-		const written = await rewrite(client, async (text) => {
+		const written = await rewrite(client, (text) => {
 			const before = reservedFromText(text);
 			const kept = before.filter((id) => !removing.has(id));
 			const held = new Set(kept);
 			const fresh = adds.map((a) => a.steamId).filter((id) => !held.has(id));
-			let placing = fitting(text, kept, fresh);
-			// Only what changes is sent once the document is past that, where the build takes it.
-			if (placing.length < fresh.length && (await takesEdits(client, S_SESSION, RESERVED_KEY)))
-				placing = fresh;
-			ids = [...kept, ...placing];
+			ids = [...kept, ...fitting(text, kept, fresh)];
 			const changed = ids.length !== before.length || ids.some((id, i) => id !== before[i]);
 			return changed ? reservedIntoText(text, ids) : null;
 		});
@@ -953,9 +952,9 @@ async function throughDocument(client: WardogsClient, plan: SyncPlan, out: Outco
 /**
  * Every tier of the join queue that changes, in one write (see rewrite), then one look at what the
  * server kept: a setting it will not have from RCON it leaves as it was and answers the write as
- * done, and a tier it did not keep is a failure, not one to write again at every look. It takes
- * MAX_QUEUE players a server, those the panel did not put there among them: past that the better
- * tiers go in and the rest wait as failed until there is room.
+ * done, and a tier it did not keep is a failure, not one to write again at every look. The better
+ * tiers go in first while the document stays within their budget, and the rest wait as failed until
+ * there is room; one already on the list only has its line changed.
  */
 async function setTiers(client: WardogsClient, plan: SyncPlan, out: Outcome): Promise<void> {
 	const adds = [...plan.adds].sort((a, b) => a.priority - b.priority);
@@ -967,11 +966,18 @@ async function setTiers(client: WardogsClient, plan: SyncPlan, out: Outcome): Pr
 			const before = queueFromText(text);
 			queue = new Map([...before].filter(([id]) => !removing.has(id)));
 			set = new Map();
-			for (const { steamId, tier } of adds)
-				if (tier && (queue.has(steamId) || queue.size < MAX_QUEUE)) {
-					queue.set(steamId, tier);
-					set.set(steamId, tier);
+			const eol = text.includes('\r\n') ? 2 : 1;
+			let size = bytes(queueIntoText(text, set, removing));
+			for (const { steamId, tier } of adds) {
+				if (!tier) continue;
+				if (!queue.has(steamId)) {
+					const cost = bytes(`.${QUEUE_KEY}=${formatQueueEntry({ steamId, tier })}`) + eol;
+					if (size + cost > QUEUE_BUDGET_BYTES) continue;
+					size += cost;
 				}
+				queue.set(steamId, tier);
+				set.set(steamId, tier);
+			}
 			const changed =
 				queue.size !== before.size || [...queue].some(([id, tier]) => before.get(id) !== tier);
 			return changed ? queueIntoText(text, set, removing) : null;
@@ -985,7 +991,7 @@ async function setTiers(client: WardogsClient, plan: SyncPlan, out: Outcome): Pr
 				out.failedRemoves.push({ ...r, error: `Could not remove: ${NOT_KEPT}` });
 			else out.removed.push(r);
 		for (const a of adds)
-			if (!set.has(a.steamId)) out.failedAdds.push({ ...a, error: `Could not add: ${QUEUE_FULL}` });
+			if (!set.has(a.steamId)) out.failedAdds.push({ ...a, error: NO_ROOM });
 			else if (queue.get(a.steamId) !== a.tier)
 				out.failedAdds.push({ ...a, error: `Could not add: ${NOT_KEPT}` });
 			else out.added.push(a);

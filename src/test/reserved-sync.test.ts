@@ -78,7 +78,7 @@ describe.skipIf(!hasTestDb)('reserved slots through the config document', () => 
 		const client = await WardogsClient.forServer(env, server);
 		const puts = { n: 0 };
 		const put = client.configCall.bind(client);
-		client.configCall = async (method, path, text, revision, type) => {
+		client.configCall = async (method, path, text, revision) => {
 			if (method === 'PUT') {
 				puts.n++;
 				await hooks.beforePut?.();
@@ -87,7 +87,7 @@ describe.skipIf(!hasTestDb)('reserved slots through the config document', () => 
 				if (hooks.loseAnswer) throw new GameError(502, 'lost', 'unreachable');
 				return r;
 			}
-			return put(method, path, text, revision, type);
+			return put(method, path, text, revision);
 		};
 		const sync = async () =>
 			reconcileServer(env, (await getServer(env, id))!, (await getOrg(env, w.org.id))!, {
@@ -309,42 +309,6 @@ describe.skipIf(!hasTestDb)('reserved slots through the config document', () => 
 			state: 'failed',
 			error: "Could not add: The server's config document is full."
 		});
-	});
-
-	test('a build that takes single edits has room for them all, past what a document holds', async () => {
-		delete process.env.MOCK_LIVE_BUILD;
-		try {
-			const t = await setup();
-			await t.give(A);
-			await t.sync();
-			// more players than the 64 KB the game takes at once has lines for
-			const many = Array.from({ length: 3500 }, (_, i) => String(76561198300000000n + BigInt(i)));
-			await env.db.insert(listEntries).values(
-				many.map((steamId) => ({
-					id: newId(),
-					listId: t.orgList.id,
-					steamId,
-					addedByName: 'owner'
-				}))
-			);
-			await t.withdraw(A);
-			const r = await t.sync();
-			expect(r).toMatchObject({ ok: true, added: many.length, removed: 1, failed: 0 });
-			const doc = await t.doc();
-			expect(doc).not.toContain(A);
-			expect(many.every((x) => doc.includes(x))).toBe(true);
-			expect(Buffer.byteLength((await readConfig(t.client)).text)).toBeGreaterThan(65_536);
-			expect(await t.stateOf(many.at(-1)!)).toEqual({ state: 'applied', error: '' });
-			// the next run finds nothing to do, and one more change goes the same way
-			const writes = t.puts.n;
-			expect(await t.sync()).toMatchObject({ ok: true, added: 0, removed: 0, failed: 0 });
-			await t.withdraw(many[0]);
-			expect(await t.sync()).toMatchObject({ ok: true, added: 0, removed: 1, failed: 0 });
-			expect(await t.doc()).not.toContain(many[0]);
-			expect(t.puts.n).toBe(writes);
-		} finally {
-			process.env.MOCK_LIVE_BUILD = 'true';
-		}
 	});
 
 	test("a refused write keeps a fixed phrase, never the game's words", async () => {

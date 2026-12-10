@@ -371,66 +371,6 @@ describe('the demo game on 0.3.3', () => {
 		expect(reserved(key)).toEqual(before);
 	});
 
-	test('takes single edits of its config, and says what each did', () => {
-		const key = randomUUID();
-		const before = reserved(key);
-		const text = () => JSON.parse(call(key, 'GET', '/v1/config').text).text as string;
-		const patch = (edits: unknown, revision = '') =>
-			mockHandle(
-				key,
-				'PATCH',
-				'/v1/config',
-				{ ...auth, ...(revision ? { 'If-Match': `"${revision}"` } : {}) },
-				JSON.stringify({ edits })
-			);
-		const SLOTS = 'WDGameSession.DefaultReservedPlayerIds';
-		const done = patch([
-			{ setting: SLOTS, add: [ID, before[0]] },
-			{ setting: SLOTS, remove: [before[1], '76561198000000778'] },
-			{ setting: 'WDGameSession.ServerName', set: 'Edited' }
-		]);
-		expect(done.status).toBe(200);
-		const said = JSON.parse(done.text);
-		expect(said.edits).toEqual([
-			{ setting: SLOTS, added: 1, alreadyListed: 1 },
-			{ setting: SLOTS, removed: 1, notListed: 1 },
-			{ setting: 'WDGameSession.ServerName', set: true }
-		]);
-		expect(reserved(key)).toEqual([...before.filter((x) => x !== before[1]), ID]);
-		expect(JSON.parse(call(key, 'GET', '/v1/status').text).serverName).toBe('Edited');
-		// a revision that moved on, and what is no edit, change nothing
-		const now = text();
-		const code = (edits: unknown, revision?: string) => {
-			const r = patch(edits, revision);
-			expect(text()).toBe(now);
-			return [r.status, JSON.parse(r.text).error.code];
-		};
-		const name = [{ setting: 'WDGameSession.ServerName', set: 'Again' }];
-		expect(code(name, 'demo00000000')).toEqual([412, 'revision_mismatch']);
-		expect(patch(name, said.revision).status).toBe(200);
-		expect(patch([{ setting: 'WDGameSession.ServerName', set: 'Edited' }]).status).toBe(200);
-		const password = { setting: 'WDRCONSettings.Password', set: 'mine' };
-		expect(code([password])).toEqual([400, 'setting_not_editable']);
-		// refused whole: the edit before it is not made either
-		expect(code([...name, password])).toEqual([400, 'setting_not_editable']);
-		expect(code([{ setting: 'WDGameSession.ServerName', add: ['x'] }])).toEqual([
-			400,
-			'not_an_array'
-		]);
-		expect(code([{ setting: 'WDGameSession.DefaultBannedPlayerIds', add: [ID] }])).toEqual([
-			400,
-			'setting_managed_by_actions'
-		]);
-		for (const odd of [[], 'x', [{ setting: SLOTS }], [{ setting: SLOTS, add: [7] }]])
-			expect(code(odd)).toEqual([400, 'bad_body']);
-		process.env.MOCK_LIVE_BUILD = 'true';
-		try {
-			expect(patch(name).status).toBe(404);
-		} finally {
-			delete process.env.MOCK_LIVE_BUILD;
-		}
-	});
-
 	test('answers every read it lists and not the one the game took away, as either build', () => {
 		const doc = (key: string) => JSON.parse(call(key, 'GET', '/v1/capabilities').text);
 		const answers = (route: string) => {
