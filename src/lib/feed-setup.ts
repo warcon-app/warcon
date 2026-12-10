@@ -17,8 +17,8 @@ export const INGEST_PATH = '/api/ingest/events';
 export const eventFeedUrl = (origin: string): string => origin.replace(/\/+$/, '') + INGEST_PATH;
 
 /**
- * Whether the server reads its feed from EventFeedEndpoints: by the keys its document says each
- * section allows, or, where the document lists none, by the build serving a report on its feed
+ * Whether the server reads its feed from EventFeedEndpoints: by the keys its document says the RCON
+ * block allows, or, where it lists none for that block, by the build serving a report on its feed
  * (`GET /v1/feed`, which came with EventFeedEndpoints in Season 2).
  */
 export function usesEventFeed(
@@ -26,9 +26,11 @@ export function usesEventFeed(
 	reportsFeed = false
 ): boolean {
 	if (!sections) return false;
-	const allowed = sections.flatMap((s) => s.allowedKeys ?? []);
-	if (!allowed.length) return reportsFeed;
-	return allowed.some((k) => k.toLowerCase() === 'eventfeedendpoints');
+	const keys = (of: ConfigSection[]) =>
+		of.flatMap((s) => s.allowedKeys ?? []).map((k) => k.toLowerCase());
+	if (keys(sections).includes('eventfeedendpoints')) return true;
+	const rcon = sections.filter((s) => s.section.toLowerCase() === EVENT_FEED_SECTION.toLowerCase());
+	return !keys(rcon).length && reportsFeed;
 }
 
 /**

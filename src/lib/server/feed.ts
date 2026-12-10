@@ -204,6 +204,24 @@ const DEDUPE_WINDOW_MS = 24 * 3600_000;
 const storedState = new Map<string, string>();
 const stateKey = (instanceId: string, s: ParsedState) => `${instanceId}|${s.state}|${s.matchId}`;
 
+/**
+ * Servers whose kills could not be read, each told in the log once an hour: a game update that
+ * renames a kill's fields shows here, where otherwise the feed looks alive and no kill comes of it.
+ * Field names and kinds only (killShape). One line a server and ten in all, so that whoever holds a
+ * feed token, and chooses what they post, can neither fill the log nor hide the others.
+ */
+const unreadTold = new Map<string, number>();
+const UNREAD_EVERY_MS = 3600_000;
+const MAX_UNREAD_LINES = 10;
+function tellUnread(serverId: string, shape: string, now: number): void {
+	for (const [id, at] of unreadTold) if (now - at >= UNREAD_EVERY_MS) unreadTold.delete(id);
+	if (unreadTold.has(serverId) || unreadTold.size >= MAX_UNREAD_LINES) return;
+	unreadTold.set(serverId, now);
+	console.warn(
+		`[warcon] kill feed: server ${serverId} sends kills that cannot be read, their fields: ${shape}`
+	);
+}
+
 /** The events not stored yet, each once. */
 function unseen<T extends { eventId: string }>(events: T[], seen: Set<string>): T[] {
 	const once = new Set<string>();
@@ -266,6 +284,7 @@ export async function ingestBatch(
 	} catch (err) {
 		throw new ApiError(400, err instanceof Error ? err.message : 'Malformed batch.');
 	}
+	if (batch.unread) tellUnread(serverId, batch.unread, now.getTime());
 	let fresh: ParsedKill[] = batch.kills;
 	let states: ParsedState[] = [];
 	let ends: ParsedEnd[] = [];

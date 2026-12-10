@@ -31,7 +31,7 @@ import { causeTags } from './cause-tags';
 import { MAX_RESTART_LEAD_MINUTES, restartWindow, type RestartSchedule } from '$lib/uptime';
 import { MAX_CHAT } from '$lib/chat';
 import { isVehicleCrash, TEAM_KILL_NOT_COUNTED, VEHICLE_CRASH } from '$lib/causes';
-import { mapName } from '$lib/format';
+import { mapName, sameMap } from '$lib/format';
 import { UNKNOWN } from './message-vars';
 import type { SteamProfileRow } from './db/schema';
 import type { TriggerKind } from '$lib/types';
@@ -1033,5 +1033,5 @@ export const onTarget = (
 	cfg: Pick<EmptyResetConfig, 'map' | 'experiences'>,
 	current: { map: string; experiences: string[] }
 ) =>
-	current.map === cfg.map &&
+	sameMap(current.map, cfg.map) &&
 	(!cfg.experiences.length || sameExperiences(cfg.experiences, current.experiences));

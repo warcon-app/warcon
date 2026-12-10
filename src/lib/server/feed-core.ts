@@ -3,6 +3,7 @@
 // database, so it is unit-tested with plain objects; feed.ts adds what only the database knows
 // (the open match, both factions) and writes.
 import { mapId } from '$lib/format';
+import { storableText } from './db/storable';
 
 export const FEED_TOKEN_PREFIX = 'wkf_';
 const FEED_TOKEN_RE = /^wkf_[A-Za-z0-9_-]{43}$/;
@@ -94,11 +95,17 @@ export interface ParsedBatch {
 	other: number;
 	/** events missing what Warcon reads from them, and events of a type Warcon does not know */
 	skipped: number;
+	/** the first kill that could not be read, by its fields alone (killShape); null when all were */
+	unread: string | null;
 }
 
 const STEAM_RE = /^\d{17}$/;
-const str = (v: unknown, max = 200): string => (typeof v === 'string' ? v.slice(0, max) : '');
+/** Text cut to `max`, with what Postgres refuses replaced: one such name would lose the whole batch. */
+const str = (v: unknown, max = 200): string =>
+	typeof v === 'string' ? storableText(v.slice(0, max)) : '';
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+/** A SteamID64, or ''. Never one cut from a longer id: seventeen digits of it name somebody else. */
+const steamIdOf = (v: unknown): string => (typeof v === 'string' && STEAM_RE.test(v) ? v : '');
 const typeOf = (e: unknown): string =>
 	e && typeof e === 'object' ? str((e as { type?: unknown }).type, 32) : '';
 
@@ -122,16 +129,77 @@ export function shortTags(raw: unknown): string[] {
 	return out;
 }
 
+/**
+ * The names build CL-548173 (0.3.3, 2026-12-10) gives a kill's own fields: scrambled, and the same in
+ * every kill on every server. The fields each event has, `distance`, `contextTags` and the new
+ * `teamkill` read as they always did. Which is which was settled that day on four full servers, 42
+ * kills against the scoreboards: the players in the first SteamID field gained the kills, those in
+ * the second the deaths, and each side's name was its player's every time.
+ *
+ * They are looked up by name, never by place or by what a value looks like: one killer and one
+ * victim of the 42 went by a name of seventeen digits, and a kill laid on the wrong player gets
+ * them kicked. A build that scrambles them otherwise is skipped until its names are added here
+ * (killShape tells them); one that sends the real names again is read by those.
+ */
+const SCRAMBLED: Record<string, string> = {
+	killerName: '_aaaakbmbgldlnphkmpecg',
+	killerId: '_aaaaiadgbafgpbbnioimn',
+	killerSteamId: '_aaaangoabmnmbgfnlmogj',
+	victimName: '_aaaakmcpaghopdhbaipfe',
+	victimId: '_aaaaihpmchabnekkojopa',
+	victimSteamId: '_aaaannjnonkfkpaboncip',
+	killerFaction: '_aaaanniikgomppmofgaap',
+	victimFaction: '_aaaanicbomeoabfjemlkn',
+	cause: '_aaaafpjmchpgonokionhp'
+};
+const KNOWN_SCRAMBLED = new Set(Object.values(SCRAMBLED));
+/** Whether a kill has a field under a scrambled name that is not one of those. */
+const hasStrangeName = (o: object): boolean =>
+	Object.keys(o).some((k) => k.startsWith('_') && !KNOWN_SCRAMBLED.has(k));
+
+/**
+ * A kill that could not be read, as its fields' names in the order they came, each with the kind of
+ * its value: what it takes to see that a game update has renamed them. Never a value, since those
+ * are players' names and ids.
+ */
+export function killShape(e: object): string {
+	const kind = (v: unknown) =>
+		typeof v === 'string'
+			? STEAM_RE.test(v)
+				? '17 digits'
+				: v
+					? 'text'
+					: 'empty'
+			: v === null
+				? 'null'
+				: Array.isArray(v)
+					? 'list'
+					: typeof v;
+	return Object.entries(e)
+		.slice(0, 40)
+		.map(([k, v]) => {
+			// a name, not a place to put an id: the sender writes these
+			const name = k.replace(/\d{6,}/g, '?').replace(/[^A-Za-z0-9_]/g, '?');
+			return `${name.slice(0, 40)} ${kind(v)}`;
+		})
+		.join(', ');
+}
+
 /** One `killed` event as a row's worth of fields, or null when it lacks what a row needs. */
 export function parseKill(e: unknown): ParsedKill | null {
 	if (!e || typeof e !== 'object') return null;
 	const o = e as Record<string, unknown>;
 	if (o.type !== 'killed') return null;
+	const own = (name: string) => o[name] ?? o[SCRAMBLED[name]];
 	const eventId = str(o.eventId, 64);
-	const victimSteamId = str(o.victimSteamId, 17);
+	const victimSteamId = steamIdOf(own('victimSteamId'));
 	const eventTime = num(o.eventTime);
-	if (!eventId || !STEAM_RE.test(victimSteamId) || eventTime === null) return null;
-	const killerSteamId = str(o.killerSteamId, 17);
+	if (!eventId || !victimSteamId || eventTime === null) return null;
+	const killerSteamId = steamIdOf(own('killerSteamId'));
+	const cause = str(own('cause'), 200) || null;
+	// No killer, or no cause, says something of a kill. Where a field goes by a name not known, that
+	// may be the one that is missing: the kill is not read as if it had none.
+	if ((!killerSteamId || !cause) && hasStrangeName(o)) return null;
 	const tags = shortTags(o.contextTags);
 	const headshot = tags.includes('Headshot');
 	const suicide = tags.includes('Suicide') || (!!killerSteamId && killerSteamId === victimSteamId);
@@ -141,11 +209,11 @@ export function parseKill(e: unknown): ParsedKill | null {
 		matchId: str(o.matchId, 64),
 		eventTime,
 		map: mapId(str(o.mapName, 64)),
-		killerSteamId: STEAM_RE.test(killerSteamId) ? killerSteamId : null,
-		killerName: STEAM_RE.test(killerSteamId) ? str(o.killerName) : null,
+		killerSteamId: killerSteamId || null,
+		killerName: killerSteamId ? str(own('killerName')) : null,
 		victimSteamId,
-		victimName: str(o.victimName),
-		cause: str(o.cause, 200) || null,
+		victimName: str(own('victimName')),
+		cause,
 		// Unreal units are centimetres.
 		distanceM: distance === null ? null : Math.round(distance) / 100,
 		headshot,
@@ -220,12 +288,16 @@ export function parseBatch(body: unknown): ParsedBatch {
 	const ends: ParsedEnd[] = [];
 	let other = 0;
 	let skipped = 0;
+	let unread: string | null = null;
 	for (const [seq, e] of (o.events as unknown[]).entries()) {
 		const type = typeOf(e);
 		if (type === 'killed') {
 			const k = parseKill(e);
 			if (k) kills.push(k);
-			else skipped++;
+			else {
+				skipped++;
+				unread ??= killShape(e as object);
+			}
 			continue;
 		}
 		const state = type === 'match_state' ? parseState(e, seq) : null;
@@ -243,7 +315,8 @@ export function parseBatch(body: unknown): ParsedBatch {
 		states,
 		ends,
 		other,
-		skipped
+		skipped,
+		unread
 	};
 }
 

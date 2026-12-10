@@ -47,6 +47,20 @@ const fingerprint = (text: unknown) => {
 	return { length: s.length, sha256: createHash('sha256').update(s).digest('hex') };
 };
 
+/**
+ * What the trail keeps of a raw request's body: JSON as it was sent (writeAudit redacts it by key
+ * name), and the fingerprint of a text body and of anything that edits the config. From 0.3.3 an
+ * edit names its setting in one field and gives the value in another, so no key says that a value is
+ * a password; raw refuses the route, and a refusal is recorded like any other.
+ */
+const rawBody = (path: unknown, body: unknown): unknown => {
+	if (typeof body === 'string') return fingerprint(body);
+	const json = body === undefined ? '' : (JSON.stringify(body) ?? '');
+	return json && (/config/i.test(str(path, 500)) || /"(edits|settings?)"\s*:/i.test(json))
+		? fingerprint(json)
+		: body;
+};
+
 // A string only: a JSON number that long arrives rounded to another 17-digit id (steam.ts).
 const steamId = (v: unknown): string => {
 	const id = typeof v === 'string' ? str(v, 32) : '';
@@ -1087,11 +1101,10 @@ export const ACTIONS: Record<string, ActionDef> = {
 		cap: 'rcon.raw',
 		mutating: true,
 		target: (p) => `${str(p.method, 10).toUpperCase()} ${str(p.path, 300)}`,
-		// Text bodies (config documents) are fingerprinted; JSON bodies are kept, redacted by key and line.
 		audit: (p) => ({
 			method: str(p.method, 10).toUpperCase(),
 			path: str(p.path, 500),
-			body: typeof p.body === 'string' ? fingerprint(p.body) : p.body
+			body: rawBody(p.path, p.body)
 		}),
 		run: async (c, p) => {
 			const method = str(p.method, 10).toUpperCase();

@@ -1,6 +1,6 @@
 // The kill feed against a real database: the game sends a batch again when it did not hear back,
 // and the copy can arrive while the first is still being written.
-import { beforeAll, describe, expect, test } from 'bun:test';
+import { beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { and, asc, eq } from 'drizzle-orm';
 import type { RequestEvent } from '@sveltejs/kit';
@@ -111,6 +111,97 @@ describe.skipIf(!hasTestDb)('kill feed ingest', () => {
 		expect(results.reduce((n, r) => n + r.accepted, 0)).toBe(2);
 		expect(results.reduce((n, r) => n + r.duplicates, 0)).toBe(22);
 		for (const id of ids) expect(await stored(w.server.id, id)).toBe(1);
+	});
+
+	// Build CL-548173 (0.3.3) scrambles the names of a kill's own fields (feed-core.ts has them).
+	const scrambled = (eventId: string, prefix = '_aaaa') => ({
+		eventId,
+		type: 'killed',
+		eventTime: 100,
+		matchId: '7e72e869-4460-4d27-aa4c-76a52ed20cb4',
+		mapName: 'Kavkazi',
+		[`${prefix}kbmbgldlnphkmpecg`]: 'Alpha',
+		[`${prefix}iadgbafgpbbnioimn`]: '-ab0d-3ff278214bfe',
+		[`${prefix}ngoabmnmbgfnlmogj`]: '76561198000000001',
+		[`${prefix}kmcpaghopdhbaipfe`]: 'Bravo',
+		[`${prefix}ihpmchabnekkojopa`]: '-bd87-743445a0467b',
+		[`${prefix}nnjnonkfkpaboncip`]: '76561198000000002',
+		[`${prefix}nniikgomppmofgaap`]: 'Valkyra',
+		[`${prefix}nicbomeoabfjemlkn`]: 'Lonestar',
+		teamkill: false,
+		[`${prefix}fpjmchpgonokionhp`]: 'Id.Item.AK74M',
+		distance: 70,
+		contextTags: []
+	});
+
+	test('a kill under the scrambled names of 0.3.3 is written as the kill it is', async () => {
+		const w = await seedWorld(env);
+		const [plain, odd] = [randomUUID(), randomUUID()];
+		const body = batchOf([plain]);
+		const r = await ingestBatch(env, w.server.id, {
+			...body,
+			events: [...body.events, scrambled(odd)]
+		});
+		expect(r).toMatchObject({ accepted: 2, skipped: 0 });
+		const row = async (eventId: string) => {
+			const found = await env.db
+				.select()
+				.from(kills)
+				.where(and(eq(kills.serverId, w.server.id), eq(kills.eventId, eventId)));
+			expect(found).toHaveLength(1);
+			return { ...found[0], eventId: '' };
+		};
+		const b = await row(odd);
+		// nothing but its id tells it from the same kill under the real names
+		expect(b).toEqual(await row(plain));
+		expect(b).toMatchObject({
+			killerSteamId: '76561198000000001',
+			killerName: 'Alpha',
+			victimSteamId: '76561198000000002',
+			victimName: 'Bravo',
+			cause: 'Id.Item.AK74M'
+		});
+		expect(r.kills.find((k) => k.eventId === odd)).toMatchObject({
+			killer: { steamId: '76561198000000001', name: 'Alpha' },
+			victim: { steamId: '76561198000000002', name: 'Bravo' }
+		});
+	});
+
+	test('kills under names not known are not guessed at, and logged by their fields alone', async () => {
+		const w = await seedWorld(env);
+		const logged: string[] = [];
+		const spy = spyOn(console, 'warn').mockImplementation((...a: unknown[]) => {
+			logged.push(a.join(' '));
+		});
+		const at = Date.now();
+		const post = async (serverId: string, minutes: number, prefix = '_zzzz') => {
+			const body = {
+				...batchOf([]),
+				events: [scrambled(randomUUID(), prefix), scrambled(randomUUID(), prefix)]
+			};
+			const r = await ingestBatch(env, serverId, body, new Date(at + minutes * 60_000));
+			expect(r).toMatchObject({ accepted: 0, skipped: 2, kills: [] });
+		};
+		try {
+			// once an hour for a server, however many shapes it sends
+			for (let i = 0; i < 30; i++) await post(w.server.id, i, `_z${'abcdefghij'[i % 10]}`);
+			expect(logged).toHaveLength(1);
+			// which keeps no other server from being told of
+			await post(w.otherServer.id, 31);
+			expect(logged).toHaveLength(2);
+			await post(w.server.id, 61);
+			expect(logged).toHaveLength(3);
+			expect(logged[1]).toContain(w.otherServer.id);
+			logged.splice(0, 1);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(logged[0]).toContain('_zzzzngoabmnmbgfnlmogj 17 digits');
+		for (const value of ['76561198', 'Alpha', 'Bravo', 'Lonestar', 'AK74M', '3ff278214bfe'])
+			expect(logged[0]).not.toContain(value);
+		expect(
+			await env.db.select({ id: kills.eventId }).from(kills).where(eq(kills.serverId, w.server.id))
+		).toEqual([]);
 	});
 
 	test("the same event id on another server is that server's own kill", async () => {

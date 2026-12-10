@@ -118,6 +118,13 @@ export function mapId(name: string): string {
 	return Object.keys(MAP_DISPLAY).find((id) => MAP_DISPLAY[id].toLowerCase() === shown) ?? name;
 }
 /**
+ * Two names of one map, however each was given: a live status has the name players know ("Sabatulo"),
+ * the catalog, the rotation and a rule's own settings the id ("Russia").
+ */
+export const sameMap = (a: string, b: string): boolean =>
+	!!a && !!b && mapId(a).toLowerCase() === mapId(b).toLowerCase();
+
+/**
  * Whether an experience is a modifier (Infantry Only, Hardcore, Limited Gear) and not a game mode.
  * The game's lists do not say which an id is; the ids do: a game mode is named for its place
  * (`Moscow_KOTH_01`), a modifier for the mode it changes (`KOTH_LimitedGear`), so a modifier the
@@ -161,22 +168,21 @@ const MODE_PREFIXES: Record<string, string> = table({
  * The game modes and modifiers of a server's whole list that go with a map, for a build that has no
  * list per map (since 0.3.3): the map's own modes first, as a picker starts on the first, then
  * everything but the modes named for another map, so one the panel has not heard of is offered
- * rather than hidden. A list with no game mode left for the map is given whole.
+ * rather than hidden. A map the server lists no mode for has none here either, as the picker says.
+ * Of a map the panel does not know it cannot tell, so a list with no mode left for it is given whole.
  */
 export function experiencesOn<T extends { id: string }>(
 	map: string | null | undefined,
 	all: T[]
 ): T[] {
 	const own = mapId(map ?? '').toLowerCase();
-	const named = (e: T, prefix: string | undefined) =>
-		!!prefix && e.id.toLowerCase().startsWith(prefix);
+	const named = (e: T, m: string) =>
+		!!MODE_PREFIXES[m] && e.id.toLowerCase().startsWith(MODE_PREFIXES[m]);
 	const others = Object.keys(MODE_PREFIXES).filter((m) => m !== own);
-	const ours = all.filter((e) => named(e, MODE_PREFIXES[own]));
-	const rest = all.filter(
-		(e) => !ours.includes(e) && !others.some((m) => named(e, MODE_PREFIXES[m]))
-	);
+	const ours = all.filter((e) => named(e, own));
+	const rest = all.filter((e) => !ours.includes(e) && !others.some((m) => named(e, m)));
 	const kept = [...ours, ...rest];
-	return kept.some((e) => !isMod(e.id)) ? kept : all;
+	return MODE_PREFIXES[own] || kept.some((e) => !isMod(e.id)) ? kept : all;
 }
 /**
  * Whether a rotation entry's experiences name no game mode for a modifier that needs one. The

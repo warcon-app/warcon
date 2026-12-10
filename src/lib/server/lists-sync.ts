@@ -577,8 +577,10 @@ async function run(
 					writable: features.reservedSlots || features.configDocument,
 					viaConfig: !features.reservedSlots
 				};
-			} catch {
-				/* a build too old to report capabilities still has the routes */
+			} catch (err) {
+				// A build too old to report capabilities still has the routes. One that could not be
+				// asked is not taken for one: 0.3.3 refuses a slot sent their way.
+				if (!(err instanceof GameError && err.code === 'no_route')) throw err;
 			}
 		}
 	} catch (err) {

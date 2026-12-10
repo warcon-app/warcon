@@ -411,8 +411,8 @@
 			{:else}
 				On this server only; a slot with an expiry is withdrawn by the panel when the time comes.
 				{#if viaConfig}
-					The panel writes the slot to +DefaultReservedPlayerIds in the server's config document,
-					which the game takes up at its next restart.
+					The panel writes the slot to +DefaultReservedPlayerIds in the server's config document.
+					The game takes it up at once from 0.3.3, and at its next restart on older builds.
 				{/if}
 				{#if listState?.canEditOrgSlots}To reserve a slot on every server, use the organisation
 					list.{/if}
@@ -548,8 +548,8 @@
 			and are handed back if withdrawn here; <Badge tone="ok">here</Badge> slots were reserved on this
 			server through the panel, which lifts them at their expiry; <Badge>local</Badge> slots were added
 			outside the panel and it leaves them alone.{#if viaConfig}
-				This build reads its reserved list from the config document at start, so a slot reserved or
-				withdrawn here is marked until the server restarts.{/if}
+				A slot the running server has yet to take up or let go is marked until it restarts; from
+				0.3.3 the game does both at once.{/if}
 		</p>
 	{:else}
 		<div class="callout mb-0">

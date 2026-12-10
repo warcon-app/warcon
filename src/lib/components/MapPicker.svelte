@@ -8,8 +8,10 @@
 		isMod,
 		lightingLabel,
 		lightingsOn,
+		mapId,
 		mapLabel,
 		modifierChoices,
+		sameMap,
 		zoneLabel
 	} from '$lib/format';
 	import MapArt from './MapArt.svelte';
@@ -69,8 +71,9 @@
 		if (my !== seq) return;
 		const read = !failure || exps.length > 0;
 		if (!read) toast(failure, 'err');
-		// The control zone of the entry being edited stays where the server lists none for the map.
-		if (!alts.length && keep?.zoneAlternator) alts = [{ tag: keep.zoneAlternator, display: '' }];
+		// The control zone of the entry being edited stays where the server lists none for its map.
+		if (!alts.length && keep?.zoneAlternator && sameMap(keep.map ?? '', m))
+			alts = [{ tag: keep.zoneAlternator, display: '' }];
 		modes = exps.filter((x) => !isMod(x.id));
 		// one box per modifier: a live server lists Limited Gear under two ids
 		modOptions = modifierChoices(exps, keep?.experiences);
@@ -98,7 +101,9 @@
 	}
 
 	export async function setFrom(entry: Partial<MapSelection>) {
-		if (entry.map && catalog.maps.some((m) => m.id === entry.map)) map = entry.map;
+		// a live status has the map's name, the catalog its id
+		const named = mapId(entry.map ?? '');
+		if (catalog.maps.some((m) => m.id === named)) map = named;
 		if (entry.lighting && catalog.lightings.some((l) => l.id === entry.lighting))
 			lighting = entry.lighting;
 		await loadMap(entry);
