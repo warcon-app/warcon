@@ -17,13 +17,15 @@ const PLAYER = '76561198000000801';
 
 /** Each route under [groupId], with a body that would change something were the group found. */
 const CALLS: { path: string; method: string; body: Record<string, unknown> }[] = [
-	{ path: '[groupId]', method: 'PATCH', body: { name: 'Taken over', servers: 'every' } },
+	{ path: '[groupId]', method: 'PATCH', body: { name: 'Taken over', servers: 'every', tier: 1 } },
 	{ path: '[groupId]', method: 'DELETE', body: {} },
 	{ path: '[groupId]/switch', method: 'PUT', body: { on: true } },
 	{ path: '[groupId]/entries', method: 'GET', body: {} },
 	{ path: '[groupId]/entries', method: 'POST', body: { steamId: PLAYER } },
 	{ path: '[groupId]/entries/[steamId]', method: 'PATCH', body: { reason: 'changed' } },
-	{ path: '[groupId]/entries/[steamId]', method: 'DELETE', body: {} }
+	{ path: '[groupId]/entries/[steamId]', method: 'DELETE', body: {} },
+	{ path: '[groupId]/import', method: 'GET', body: {} },
+	{ path: '[groupId]/import', method: 'POST', body: { steamIds: [PLAYER] } }
 ];
 
 describe.skipIf(!hasTestDb)('a group id', () => {

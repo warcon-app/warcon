@@ -111,6 +111,8 @@ describe('the Bounty rule, settings', () => {
 		expect(rewardWords({ reward: 'slot', slotDays: 1 })).toBe('a reserved slot for 1 day');
 		expect(rewardWords({ reward: 'slot', slotDays: 3 })).toBe('a reserved slot for 3 days');
 		expect(rewardWords({ reward: 'none', slotDays: 3 })).toBe('');
+		expect(rewardWords({ reward: 'slot', slotDays: 3 }, 2)).toBe('queue priority for 3 days');
+		expect(rewardWords({ reward: 'none', slotDays: 3 }, 2)).toBe('');
 	});
 });
 

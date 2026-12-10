@@ -30,7 +30,7 @@ import {
 import { WardogsClient } from '$lib/server/rcon';
 import { MAX_QUEUE, queueFromText, queueIntoText, type Tier } from '$lib/queue-doc';
 import { reservedFromText } from '$lib/reserved-doc';
-import type { ListEntryView, ServerQueueView, SlotGroupView } from '$lib/types';
+import type { ListEntryView, ServerQueueView, SlotGroupView, TierCandidate } from '$lib/types';
 import { hasTestDb, testEnv } from './db';
 import { callApi, stubGateway, type CallInput } from './call';
 import { seedWorld, type World } from './world';
@@ -426,6 +426,72 @@ describe.skipIf(!hasTestDb)('queue priority', () => {
 		await g.add(held);
 		const offered = await importCandidates(env, (await getOrg(env, t.w.org.id))!);
 		expect(offered.map((c) => [c.kind, c.steamId])).toContainEqual(['reserve', held]);
+	});
+
+	test('an owner takes over players who were given a tier outside the panel', async () => {
+		const t = await setup();
+		await t.outside([A, 5], [B, 2], [C, 3]);
+		await t.look();
+		const vip = await t.group('VIP', { tier: 1 }, false);
+		const gold = await t.group('Gold', { tier: 2 });
+		// C is another group's already, and A this one's: left in the tier the server had them in
+		await gold.add(C);
+		await vip.add(A);
+		const params = { id: t.w.org.id, groupId: vip.id };
+		const offered = async (who = t.w.users.owner) => {
+			const r = await api(who, 'GET', 'orgs/[id]/slot-groups/[groupId]/import', { params });
+			return r.status === 200
+				? (r.body as { candidates: TierCandidate[]; total: number })
+				: r.status;
+		};
+		const take = (steamIds: unknown, who = t.w.users.owner) =>
+			api(who, 'POST', 'orgs/[id]/slot-groups/[groupId]/import', { params, body: { steamIds } });
+		const on = (tier: number) => [{ serverId: t.id, serverName: expect.any(String), tier }];
+		expect(await offered()).toMatchObject({
+			total: 2,
+			candidates: [
+				{ steamId: A, inGroup: true, servers: on(5) },
+				{ steamId: B, inGroup: false, servers: on(2) }
+			]
+		});
+		// reading who has what everywhere, and taking them over, is an owner's alone
+		for (const [who, refusal] of [
+			['admin', 403],
+			['orgSlots', 403],
+			['keyAll', 403],
+			// not told that the organisation has lists at all
+			['viewer', 404],
+			['outsider', 404]
+		] as const) {
+			expect([who, await offered(t.w.users[who])]).toEqual([who, refusal]);
+			expect([who, (await take([B], t.w.users[who])).status]).toEqual([who, refusal]);
+		}
+
+		// off, the group would take from them the tier they have
+		const off = await take([A, B]);
+		expect([off.status, off.message]).toEqual([
+			409,
+			'Switch VIP on first: while it is off, its players have no tier anywhere.'
+		]);
+		await vip.switch(true);
+		for (const bad of [[], 'all', ['7656'], [null]])
+			expect([bad, (await take(bad)).status]).toEqual([bad, 400]);
+		const stranger = many(1)[0];
+		const done = await take([A, B, C, stranger, B]);
+		expect(done.body).toMatchObject({ ok: true, imported: 2, skipped: 2 });
+		await t.sync();
+		// the group's tier now, where it was something else; nobody else is touched
+		expect([await t.tierOf(A), await t.tierOf(B), await t.tierOf(C)]).toEqual([1, 1, 3]);
+		expect(await t.tierOf(stranger)).toBeNull();
+		expect([await vip.standing(A), await vip.standing(B)]).toEqual([
+			['applied', ''],
+			['applied', '']
+		]);
+		expect(await offered()).toEqual({ ok: true, candidates: [], total: 0 } as never);
+		// and they are the panel's: out of the group, out of the tier
+		await vip.archive();
+		await t.sync();
+		expect([await t.tierOf(A), await t.tierOf(B), await t.tierOf(C)]).toEqual([null, null, 3]);
 	});
 
 	test('the server’s list: best first, a page at a time, found by SteamID or name', async () => {

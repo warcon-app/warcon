@@ -76,7 +76,7 @@ import {
 import { getProfiles, steamEnabled } from './steam';
 import { localSignals, orgServers, type LocalSignals } from './players';
 import { gateway } from './gateway';
-import { groupHolders, groupIn, groupsStanding } from './slot-groups';
+import { groupHolders, groupIn, groupsStanding, rewardTier } from './slot-groups';
 import { SLOT_GROUP_GONE, slotScopeOf, slotTargetOf, type SlotScope } from './slot-scope';
 import type { SessionUser } from './access';
 import type { ServerAccess } from './access-resolve';
@@ -2768,6 +2768,7 @@ async function evalSeedReward(
 	// A slot in a group: whoever the group holds already has theirs, which the server's reserved
 	// list does not show while the group is off or not given to this server. A group that is no
 	// longer the organisation's gets nobody, and no whisper promises a slot: said on the rule, once.
+	let tier: number | null = null;
 	if (cfg.scope === 'group' && earned.length) {
 		const group = await groupIn(env, ctx.server.orgId, cfg.groupId);
 		if (!group) {
@@ -2783,6 +2784,7 @@ async function evalSeedReward(
 			earned.map((e) => e.p.steamId)
 		);
 		earned = earned.filter((e) => !held.has(e.p.steamId));
+		tier = group.tier;
 	}
 	const stats = await statsFor(
 		read,
@@ -2838,7 +2840,7 @@ async function evalSeedReward(
 		out.updates.push({
 			id: row.id,
 			lastFiredAt: ctx.ts,
-			lastResult: `Reserving a slot for ${n === 1 ? last : `${n} players`}`
+			lastResult: `${tier === null ? 'Reserving a slot for' : 'Giving queue priority to'} ${n === 1 ? last : `${n} players`}`
 		});
 }
 
@@ -3692,8 +3694,8 @@ export async function dryRun(
 		// a leave dated to the same moment as a batch comes after it: a player is seen, then gone
 		events.sort((a, b) => a.at - b.at || (a.kind === b.kind ? 0 : a.kind === 'kills' ? -1 : 1));
 		const { outcomes, open } = bountyReplay(c, events);
-		const reward = rewardWords(c);
 		const slot = c.reward === 'slot';
+		const reward = rewardWords(c, slot ? await rewardTier(env, server.orgId, c) : null);
 		const counted = { set: 0, claim: 0, lapse: 0 };
 		for (const o of outcomes) {
 			if (o.at < from.getTime()) continue;
@@ -4171,15 +4173,17 @@ export async function dryRun(
 			.sort((a, b) => a[1].crossedAt! - b[1].crossedAt!);
 		// As the live rule: a slot in a group passes over whoever the group holds already.
 		let inGroup = new Set<string>();
+		let tier: number | null = null;
 		if (c.scope === 'group') {
 			const group = await groupIn(env, server.orgId, c.groupId);
-			if (group)
+			if (group) {
+				tier = group.tier;
 				inGroup = await groupHolders(
 					env,
 					group.id,
 					crossed.map(([steamId]) => steamId)
 				);
-			else result.notes.push(SLOT_GROUP_GONE);
+			} else result.notes.push(SLOT_GROUP_GONE);
 		}
 		const where =
 			c.scope === 'server'
@@ -4196,12 +4200,12 @@ export async function dryRun(
 			const at = new Date(t.crossedAt!);
 			push(
 				at,
-				`reserve ${names.get(steamId)} (${steamId}) ${where} until ${dateOf(new Date(at.getTime() + c.slotDays * 86400_000))}: ${Math.floor(t.seconds / 60)} min with ${c.lowAt} or fewer on`
+				`${tier === null ? 'reserve' : `queue priority, tier ${tier}, for`} ${names.get(steamId)} (${steamId}) ${where} until ${dateOf(new Date(at.getTime() + c.slotDays * 86400_000))}: ${Math.floor(t.seconds / 60)} min with ${c.lowAt} or fewer on`
 			);
 		}
 		const lowMinutes = Math.round(stretches.reduce((n, l) => n + (l.to - l.from), 0) / 60_000);
 		result.notes.push(
-			`The server was at or under ${c.lowAt} players for ${lowMinutes} min of the window; ${totals.size} player${totals.size === 1 ? '' : 's'} earned seed time${held ? `, ${held} of those who reached ${c.minutes} min already hold a reserved slot and would be skipped` : ''}.`
+			`The server was at or under ${c.lowAt} players for ${lowMinutes} min of the window; ${totals.size} player${totals.size === 1 ? '' : 's'} earned seed time${held ? `, ${held} of those who reached ${c.minutes} min already hold ${tier === null ? 'a reserved slot' : 'a slot or are in the group'} and would be skipped` : ''}.`
 		);
 		result.notes.push(
 			`Replayed over the last 24 hours only; the live rule adds up seed time over ${c.windowDays} day${c.windowDays === 1 ? '' : 's'}, so it can also fire for players this replay does not show.`

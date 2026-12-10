@@ -29,7 +29,8 @@ import { ensureServerLists, grantEntry, listOf, serverListOf } from '$lib/server
 import { desiredFor } from '$lib/server/lists-sync';
 import { forgetMemory, memoryFor } from '$lib/server/observe';
 import { startDelivery, stopDelivery, wakeDelivery } from '$lib/server/outbox';
-import { groupIn } from '$lib/server/slot-groups';
+import { groupIn, rewardTier } from '$lib/server/slot-groups';
+import { rewardWords } from '$lib/server/bounty';
 import { SLOT_GROUP_GONE } from '$lib/server/slot-scope';
 import { evaluateTriggers, validateConfig, type TickContext } from '$lib/server/triggers';
 import type { DossierView, DryRunResult, Player, RuleSlotGroup, TriggerView } from '$lib/types';
@@ -96,13 +97,20 @@ describe.skipIf(!hasTestDb)('a rule that gives its slots in a reserved-slot grou
 	async function group(
 		w: World,
 		name: string,
-		o: { on?: boolean; servers?: 'every' | string[]; who?: PrincipalName; orgId?: string } = {}
+		o: {
+			on?: boolean;
+			servers?: 'every' | string[];
+			who?: PrincipalName;
+			orgId?: string;
+			/** a tier of the join queue in place of a slot */
+			tier?: number;
+		} = {}
 	): Promise<string> {
 		const who = o.who ?? 'owner';
 		const orgId = o.orgId ?? w.org.id;
 		const made = await api(w, who, 'POST api/orgs/[id]/slot-groups', {
 			params: { id: orgId },
-			body: { name, servers: o.servers ?? 'every' }
+			body: { name, servers: o.servers ?? 'every', tier: o.tier }
 		});
 		expect(made.status).toBe(201);
 		const id = (made.body as { group: { id: string } }).group.id;
@@ -521,6 +529,82 @@ describe.skipIf(!hasTestDb)('a rule that gives its slots in a reserved-slot grou
 		}
 	});
 
+	test('where the group gives a tier of the join queue, that is what is given and said', async () => {
+		const w = await world();
+		const [server] = await env.db.select().from(servers).where(eq(servers.id, w.server.id));
+		const [org] = await env.db.select().from(organizations).where(eq(organizations.id, w.org.id));
+		forgetMemory(server.id);
+		const m = memoryFor(server, org);
+		try {
+			const vip = await group(w, 'VIP', { tier: 2 });
+			const hook = await api(w, 'owner', 'POST api/orgs/[id]/json-webhooks', {
+				params: { id: w.org.id },
+				body: { url: 'https://93.184.216.34/grants', events: ['seed_reward'], serverIds: null }
+			});
+			expect(hook.status).toBe(201);
+			const to = { scope: 'group', groupId: vip };
+			const [a, b] = [steam(), steam()];
+			const seeded = await deliver(w.server.id, 'seed_reward', { steamId: a, slotDays: 7, ...to });
+			expect([seeded.state, seeded.outcome]).toEqual([
+				'delivered',
+				expect.stringMatching(
+					/^Gave Seeder queue priority, tier 2, until \d{4}-\d\d-\d\d\.$/
+				) as unknown as string
+			]);
+			const want = await desiredFor(env, server, (await getOrg(env, w.org.id))!);
+			expect([want.queue, want.reserved]).toEqual([[{ steamId: a, listId: vip, tier: 2 }], []]);
+			// no slot is held by it, so no rule that spares those who hold one spares them
+			expect(m.reserved.has(a)).toBe(false);
+			const [told] = await env.db
+				.select({ body: jsonWebhookPosts.body })
+				.from(jsonWebhookPosts)
+				.where(like(jsonWebhookPosts.body, `%"steamId":"${a}"%`));
+			expect(JSON.parse(told.body).slot).toMatchObject({
+				scope: 'group',
+				tier: 2,
+				group: { id: vip, name: 'VIP' }
+			});
+
+			const again = await deliver(w.server.id, 'seed_reward', { steamId: a, slotDays: 7, ...to });
+			expect([again.state, again.outcome]).toEqual([
+				'skipped',
+				`${a} already has queue priority, tier 2, in the rule's reserved-slot group.`
+			]);
+			const won = await deliver(w.server.id, 'bounty_reward', { steamId: b, slotDays: 1, ...to });
+			expect(won.outcome).toMatch(/^Gave Seeder queue priority, tier 2, until /);
+			const longer = await deliver(w.server.id, 'bounty_reward', {
+				steamId: b,
+				slotDays: 3,
+				...to
+			});
+			expect(longer.outcome).toMatch(/^Seeder's queue priority now lasts until /);
+			const shorter = await deliver(w.server.id, 'bounty_reward', {
+				steamId: b,
+				slotDays: 1,
+				...to
+			});
+			expect(shorter.outcome).toBe(
+				"Seeder already holds queue priority, tier 2, in the rule's reserved-slot group that lasts as long or longer."
+			);
+			expect(m.reserved.has(b)).toBe(false);
+			// the words a Bounty announces, by what the group gives now
+			const words = async () =>
+				rewardWords(
+					{ reward: 'slot', slotDays: 1 },
+					await rewardTier(env, w.org.id, { scope: 'group', groupId: vip })
+				);
+			expect(await words()).toBe('queue priority for 1 day');
+			await api(w, 'owner', 'PATCH api/orgs/[id]/slot-groups/[groupId]', {
+				params: { id: w.org.id, groupId: vip },
+				body: { tier: null }
+			});
+			expect(await words()).toBe('a reserved slot for 1 day');
+			expect(await rewardTier(env, w.otherOrg.id, { scope: 'group', groupId: vip })).toBeNull();
+		} finally {
+			forgetMemory(server.id);
+		}
+	});
+
 	test("no slot is written for a group that is not the organisation's own", async () => {
 		const w = await world();
 		const theirs = await group(w, 'Their seeders', { who: 'outsider', orgId: w.otherOrg.id });
@@ -911,7 +995,9 @@ describe.skipIf(!hasTestDb)('a rule that gives its slots in a reserved-slot grou
 			expect(data.triggers.map((t) => t.config)).toMatchObject([{ scope: 'group', groupId }]);
 			if (data.slotGroups) {
 				named.push(who);
-				expect(data.slotGroups).toEqual([{ id: groupId, name: NAME, on: false, here: true }]);
+				expect(data.slotGroups).toEqual([
+					{ id: groupId, name: NAME, on: false, here: true, tier: null }
+				]);
 			} else expect([who, JSON.stringify(data).includes(NAME)]).toEqual([who, false]);
 		}
 		expect(named).toEqual(['admin', 'owner', 'site']);

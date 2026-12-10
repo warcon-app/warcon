@@ -571,6 +571,8 @@ export interface RuleSlotGroup {
 	on: boolean;
 	/** given to the server the rule is on */
 	here: boolean;
+	/** the tier of the join queue it gives in place of a slot; null for a slot */
+	tier: Tier | null;
 }
 
 /** Where a player stands with a server's Seeding reward, as the rule adds it up. */
@@ -586,7 +588,7 @@ export interface SeedRewardProgress {
 	/** the reserved-slot group a rule with that scope gives its slots in, and the player's entry in
 	 *  it if it holds them already (`until` null for one with no end); null for any other rule, for
 	 *  a group that is gone, and for whoever does not edit the organisation's reserved slots */
-	group: { name: string; held: { until: string | null } | null } | null;
+	group: { name: string; tier: Tier | null; held: { until: string | null } | null } | null;
 	/** seed time banked on this server in the window */
 	seconds: number;
 	/** a reserved slot the player holds here, which the rule passes over them for; `until` when
@@ -848,6 +850,18 @@ export interface ImportCandidate {
 	steamId: string;
 	name: string | null;
 	servers: { serverId: string; serverName: string; reason: string; bannedBy: string }[];
+}
+
+/**
+ * A player given a tier of the join queue outside the panel, whom a group's owner may take over:
+ * the servers of the group's that have them, and in which tier.
+ */
+export interface TierCandidate {
+	steamId: string;
+	name: string | null;
+	/** in the group already, and left in the tier the server had them in until taken over */
+	inGroup: boolean;
+	servers: { serverId: string; serverName: string; tier: Tier }[];
 }
 
 /** One ban as the server's Bans page shows it. */

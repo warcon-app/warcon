@@ -54,6 +54,8 @@ export function seedRewardGranted(g: {
 	scope: 'server' | 'org' | 'group';
 	/** the reserved-slot group the slot is in, for a rule that gives its slots in one */
 	group?: { id: string; name: string } | null;
+	/** the tier of the join queue that group gives in place of a slot, when it does */
+	tier?: number | null;
 	expiresAt: Date;
 	days: number;
 	rule: { id: string | null; name: string };
@@ -73,7 +75,8 @@ export function seedRewardGranted(g: {
 				scope: g.scope,
 				expiresAt: g.expiresAt.toISOString(),
 				days: g.days,
-				...(g.group ? { group: g.group } : {})
+				...(g.group ? { group: g.group } : {}),
+				...(g.tier ? { tier: g.tier } : {})
 			},
 			rule: g.rule,
 			seedMinutes: g.seedMinutes

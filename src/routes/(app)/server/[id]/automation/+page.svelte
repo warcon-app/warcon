@@ -373,6 +373,11 @@
 					? `in ${slotGroup(c.groupId)?.name ?? 'a group that is gone'}`
 					: 'in a reserved-slot group'
 				: org;
+	/** what a rule hands out and where, for its line in the table; `slot`: how it calls a slot */
+	const giftWords = (c: Record<string, unknown>, slot: string) => {
+		const tier = c.scope === 'group' ? slotGroup(c.groupId)?.tier : null;
+		return `${tier ? `queue tier ${tier}` : slot} ${slotWhere(c, 'on every server', 'here')}`;
+	};
 	/**
 	 * what a Kill distance rule may do: flag or kick (Kick), warn (Chat), kill and whisper (Kill and
 	 * Chat), ban on this server's list (Bans) or the org's (Org ban list)
@@ -497,12 +502,21 @@
 											? 'Needs Match control'
 											: '';
 	/** A Bounty rule's texts until they are written: a slot is named, an announcement-only rule asks. */
-	const bountyTexts = (reward: 'slot' | 'none') =>
+	/** the whispers a rule begins with, by what it hands out: a slot, or a tier of the join queue */
+	const SEED_WHISPER = {
+		slot: 'Thanks for seeding {server}, {name}: you have a reserved slot until {until}.',
+		queue: 'Thanks for seeding {server}, {name}: you have queue priority until {until}.'
+	};
+	const BOUNTY_WHISPER = {
+		slot: 'Bounty claimed. Your reserved slot lasts until {until}.',
+		queue: 'Bounty claimed. Your queue priority lasts until {until}.'
+	};
+	const bountyTexts = (reward: 'slot' | 'none', gift: 'slot' | 'queue' = 'slot') =>
 		reward === 'slot'
 			? {
 					setMessage: 'BOUNTY on {name}: {streak} kills without dying. Kill them for {reward}.',
 					claimMessage: "{name} ended {target}'s run of {streak} and takes {reward}.",
-					whisper: 'Bounty claimed. Your reserved slot lasts until {until}.'
+					whisper: BOUNTY_WHISPER[gift]
 				}
 			: {
 					setMessage: 'BOUNTY on {name}: {streak} kills without dying. Who ends the run?',
@@ -511,10 +525,20 @@
 				};
 	/** Switching the reward swaps the texts still as the rule began them. */
 	const swapBounty = (f: Form) => {
-		const from = bountyTexts(f.bountyReward === 'slot' ? 'none' : 'slot');
-		const to = bountyTexts(f.bountyReward);
+		const from = bountyTexts(f.bountyReward === 'slot' ? 'none' : 'slot', giftOf(f));
+		const to = bountyTexts(f.bountyReward, giftOf(f));
 		for (const k of ['setMessage', 'claimMessage', 'whisper'] as const)
 			if (f[k] === from[k]) f[k] = to[k];
+	};
+	/** What a rule's reward is where the form sends it: some groups give a tier of the join queue. */
+	const giftOf = (f: Form): 'slot' | 'queue' =>
+		f.slotScope === 'group' && slotGroup(f.slotGroupId)?.tier ? 'queue' : 'slot';
+	/** Sending the reward elsewhere swaps a whisper still as the rule began it, to name what it is. */
+	const fitWhisper = (f: Form) => {
+		const to = giftOf(f);
+		const from = to === 'slot' ? 'queue' : 'slot';
+		if (f.kind === 'seed_reward' && f.message === SEED_WHISPER[from]) f.message = SEED_WHISPER[to];
+		if (f.kind === 'bounty' && f.whisper === BOUNTY_WHISPER[from]) f.whisper = BOUNTY_WHISPER[to];
 	};
 	/** The Add rule picker is open; `fromPicker`: the editor came from it, so it offers the way back. */
 	let picking = $state(false);
@@ -874,7 +898,7 @@
 					: kind === 'restart_notice'
 						? 'Scheduled restart: the server restarts when this round ends. Rejoin in a minute or two.'
 						: kind === 'seed_reward'
-							? 'Thanks for seeding {server}, {name}: you have a reserved slot until {until}.'
+							? SEED_WHISPER.slot
 							: kind === 'two_teams'
 								? 'You have been placed on {team}.'
 								: kind === 'switch_cooldown'
@@ -1716,7 +1740,7 @@
 					`${c.streak} kills without dying, with ${c.minPlayers}+ on`,
 					c.reward === 'none'
 						? 'announced only'
-						: `reserved slot ${slotWhere(c, 'on every server', 'here')} for ${days} day${days === 1 ? '' : 's'}`,
+						: `${giftWords(c, 'reserved slot')} for ${days} day${days === 1 ? '' : 's'}`,
 					c.claimMessage ? 'announces the claim' : '',
 					c.whisper ? 'whispers the claimer' : ''
 				]
@@ -1724,7 +1748,7 @@
 					.join(' · ');
 			}
 			case 'seed_reward':
-				return `${c.minutes} min with ${c.lowAt} or fewer on${c.untilFull === false ? '' : `, staying until ${typeof c.fullAt === 'number' ? `${c.fullAt}+ on` : 'it fills'}`}, within ${c.windowDays} day${c.windowDays === 1 ? '' : 's'} · slot ${slotWhere(c, 'on every server', 'here')} for ${c.slotDays} day${c.slotDays === 1 ? '' : 's'}${c.message ? ' · with a whisper' : ''}`;
+				return `${c.minutes} min with ${c.lowAt} or fewer on${c.untilFull === false ? '' : `, staying until ${typeof c.fullAt === 'number' ? `${c.fullAt}+ on` : 'it fills'}`}, within ${c.windowDays} day${c.windowDays === 1 ? '' : 's'} · ${giftWords(c, 'slot')} for ${c.slotDays} day${c.slotDays === 1 ? '' : 's'}${c.message ? ' · with a whisper' : ''}`;
 			case 'rotation_shuffle': {
 				const maps = Array.isArray(c.maps) ? (c.maps as string[]) : [];
 				return `${maps.length ? maps.map((m) => mapLabel(data.catalog, m)).join(', ') : 'The maps'} in turn · zones in turn · a new order every day`;
@@ -2198,6 +2222,7 @@
 					onchange={() => {
 						f.slotScope = 'group';
 						if (!slotGroup(f.slotGroupId)) f.slotGroupId = groups[0]?.id ?? '';
+						fitWhisper(f);
 					}}
 				/>
 				{slotGroups ? 'in the group' : 'in a reserved-slot group'}</label
@@ -2207,6 +2232,7 @@
 					class="input w-auto pr-[30px]"
 					aria-label="Reserved-slot group"
 					bind:value={f.slotGroupId}
+					onchange={() => fitWhisper(f)}
 					disabled={!usable || f.slotScope !== 'group'}
 					required={f.slotScope === 'group'}
 				>
@@ -2216,7 +2242,9 @@
 						>
 					{/if}
 					{#each groups as g (g.id)}
-						<option value={g.id}>{g.name}{g.on ? '' : ' (off)'}</option>
+						<option value={g.id}
+							>{g.name}{g.tier ? `, queue tier ${g.tier}` : ''}{g.on ? '' : ' (off)'}</option
+						>
 					{/each}
 				</select>
 			{/if}
@@ -2240,14 +2268,21 @@
 		<p class="text-[12px] text-warn">
 			The group this rule gave its slots in is gone, so it gives none. Choose where they go.
 		</p>
-	{:else if g && !g.on}
+	{/if}
+	{#if g?.tier}
 		<p class="text-[12px] text-mist-400">
-			{g.name} is switched off. The player goes on its list now and holds a slot once it is switched on;
-			the slot's days run from the grant either way.
+			{g.name} gives queue priority, tier {g.tier}, in place of a slot.
+		</p>
+	{/if}
+	{#if g && !g.on}
+		<p class="text-[12px] text-mist-400">
+			{g.name} is switched off. The player goes on its list now and gets {g.tier
+				? 'the tier'
+				: 'a slot'} once it is switched on; the days run from the grant either way.
 		</p>
 	{:else if g && !g.here}
 		<p class="text-[12px] text-mist-400">
-			{g.name} is not given to this server. The slot counts on the servers it is given to.
+			{g.name} is not given to this server. What it gives counts on the servers it is given to.
 		</p>
 	{/if}
 {/snippet}
@@ -4122,7 +4157,7 @@
 								aria-label="Counted over the last, days"
 								required
 							/>
-							days earns a reserved slot for
+							days earns {giftOf(f) === 'queue' ? 'queue priority' : 'a reserved slot'} for
 							<input
 								class="input w-20 text-right"
 								type="number"
@@ -4141,10 +4176,17 @@
 									bind:group={f.slotScope}
 									value="server"
 									disabled={!canSlotHere}
+									onchange={() => fitWhisper(f)}
 								/> on this server only</label
 							>
 							<label class="flex items-center gap-2 {canSlotOrg ? '' : 'text-mist-600'}"
-								><input type="radio" bind:group={f.slotScope} value="org" disabled={!canSlotOrg} />
+								><input
+									type="radio"
+									bind:group={f.slotScope}
+									value="org"
+									disabled={!canSlotOrg}
+									onchange={() => fitWhisper(f)}
+								/>
 								on every server in the organisation</label
 							>
 							{@render slotGroupChoice(f, false)}
@@ -4211,7 +4253,8 @@
 									value="slot"
 									disabled={!canSlotHere && !canSlotOrg}
 									onchange={() => swapBounty(f)}
-								/> A reserved slot for</label
+								/>
+								{giftOf(f) === 'queue' ? 'Queue priority' : 'A reserved slot'} for</label
 							>
 							<input
 								class="input w-20 text-right"
@@ -4234,6 +4277,7 @@
 									bind:group={f.slotScope}
 									value="server"
 									disabled={!canSlotHere || f.bountyReward !== 'slot'}
+									onchange={() => fitWhisper(f)}
 								/> on this server only</label
 							>
 							<label
@@ -4245,6 +4289,7 @@
 									bind:group={f.slotScope}
 									value="org"
 									disabled={!canSlotOrg || f.bountyReward !== 'slot'}
+									onchange={() => fitWhisper(f)}
 								/> on every server in the organisation</label
 							>
 							{@render slotGroupChoice(f, f.bountyReward !== 'slot')}
@@ -4294,7 +4339,9 @@
 					<p class="note">
 						{'{name}'} is the marked player when the bounty is set and the claimer after;
 						{'{target}'} is always the marked player, {'{streak}'} their run{#if f.bountyReward === 'slot'},
-							{'{reward}'} “a reserved slot for {Number(f.slotDays)}
+							{'{reward}'} “{giftOf(f) === 'queue' ? 'queue priority' : 'a reserved slot'} for {Number(
+								f.slotDays
+							)}
 							day{Number(f.slotDays) === 1 ? '' : 's'}”{/if}. The bounty and the claim are broadcast
 						to the whole server.
 					</p>

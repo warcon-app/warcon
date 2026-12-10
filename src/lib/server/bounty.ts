@@ -83,9 +83,17 @@ export function validateBounty(c: Record<string, unknown>): BountyConfig {
 
 const days = (n: number) => `${n} day${n === 1 ? '' : 's'}`;
 
-/** The reward in words, for `{reward}` and the panel's own lines; '' for none. */
-export const rewardWords = (cfg: Pick<BountyConfig, 'reward' | 'slotDays'>): string =>
-	cfg.reward === 'slot' ? `a reserved slot for ${days(cfg.slotDays)}` : '';
+/**
+ * The reward in words, for `{reward}` and the panel's own lines; '' for none. `tier`: the tier of the
+ * join queue the rule's group gives in place of a slot, when it goes in one that does.
+ */
+export const rewardWords = (
+	cfg: Pick<BountyConfig, 'reward' | 'slotDays'>,
+	tier: number | null = null
+): string =>
+	cfg.reward === 'slot'
+		? `${tier === null ? 'a reserved slot' : 'queue priority'} for ${days(cfg.slotDays)}`
+		: '';
 
 /** One player of a kill as the rule reads them. */
 export interface BountyPlayer {

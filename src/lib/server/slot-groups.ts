@@ -19,6 +19,7 @@ import {
 	listEntries,
 	lists,
 	serverLists,
+	serverListState,
 	servers,
 	triggers,
 	type ListRow,
@@ -27,6 +28,7 @@ import {
 import {
 	insertEntry,
 	lockOrg,
+	namesFor,
 	orgServerRefs,
 	parseExpiry,
 	rosterOf,
@@ -38,7 +40,13 @@ import { isListOn } from './lists-plan';
 import { requireSteamId } from './steam';
 import { gateway } from './gateway';
 import { isTier, type Tier } from '$lib/queue-doc';
-import type { ListEntryView, ListSyncSummary, RuleSlotGroup, SlotGroupView } from '$lib/types';
+import type {
+	ListEntryView,
+	ListSyncSummary,
+	RuleSlotGroup,
+	SlotGroupView,
+	TierCandidate
+} from '$lib/types';
 
 const NAME_MAX = 40;
 /** A window may be set up to a year ahead, and must last past the next minute. */
@@ -616,6 +624,163 @@ export async function updateGroupEntry(
 	return { entry: { steamId, reason: row.reason, expiresAt: iso(row.expiresAt) } };
 }
 
+// ---- tiers given outside the panel ----------------------------------------------------------------
+// A player another tool (or the file) put in a tier of a server's join queue keeps it: the sync leaves
+// alone what it did not put there. An owner may take them over into a group, and from then on the
+// group says their tier on every server it reaches.
+
+/** The most players taken over in one go, and offered at once. */
+const IMPORT_MAX = 500;
+
+/**
+ * The players a group may take over: in a tier on one of its servers that the panel did not give,
+ * and in no other group that gives one. The first IMPORT_MAX of them (of `among` alone, when
+ * given), and how many there are.
+ */
+export async function tierCandidates(
+	env: Env,
+	org: OrgRow,
+	group: ListRow,
+	among: string[] | null = null
+): Promise<{ candidates: TierCandidate[]; total: number }> {
+	const srv = group.tier === null ? [] : await groupServers(env, group);
+	if (!srv.length || among?.length === 0) return { candidates: [], total: 0 };
+	const rows = await env.db.execute<{
+		steamId: string;
+		serverId: string;
+		tier: number;
+		inGroup: boolean;
+		total: number;
+	}>(sql`
+		WITH outside AS (
+			SELECT q.steam_id, q.server_id, q.tier FROM server_queue_tiers q
+			 WHERE q.server_id IN ${srv.map((s) => s.id)}
+			   ${among ? sql`AND q.steam_id IN ${among}` : sql``}
+			   AND NOT EXISTS (SELECT 1 FROM server_list_state s
+			                    WHERE s.server_id = q.server_id AND s.kind = 'queue'
+			                      AND s.steam_id = q.steam_id)
+			   AND NOT EXISTS (SELECT 1 FROM list_entries e JOIN lists l ON l.id = e.list_id
+			                    WHERE e.steam_id = q.steam_id AND e.removed_at IS NULL
+			                      AND l.org_id = ${org.id} AND l.server_id IS NULL
+			                      AND l.archived_at IS NULL AND l.tier IS NOT NULL
+			                      AND l.id <> ${group.id})
+		), first AS (SELECT DISTINCT steam_id FROM outside ORDER BY steam_id LIMIT ${IMPORT_MAX})
+		SELECT o.steam_id AS "steamId", o.server_id AS "serverId", o.tier,
+		       EXISTS (SELECT 1 FROM list_entries e WHERE e.list_id = ${group.id}
+		                  AND e.steam_id = o.steam_id AND e.removed_at IS NULL) AS "inGroup",
+		       (SELECT COUNT(DISTINCT steam_id)::int FROM outside) AS total
+		  FROM outside o JOIN first USING (steam_id) ORDER BY o.steam_id`);
+	const nameOf = new Map(srv.map((s) => [s.id, s.name]));
+	const out = new Map<string, TierCandidate>();
+	for (const r of rows) {
+		if (!isTier(r.tier)) continue;
+		const c: TierCandidate = out.get(r.steamId) ?? {
+			steamId: r.steamId,
+			name: null,
+			inGroup: r.inGroup,
+			servers: []
+		};
+		out.set(r.steamId, c);
+		c.servers.push({
+			serverId: r.serverId,
+			serverName: nameOf.get(r.serverId) ?? '',
+			tier: r.tier
+		});
+	}
+	const names = await namesFor(
+		env,
+		(await orgServerRefs(env, org.id)).map((s) => s.id),
+		[...out.keys()]
+	);
+	for (const c of out.values()) c.name = names.get(c.steamId) ?? null;
+	return { candidates: [...out.values()], total: rows[0]?.total ?? 0 };
+}
+
+/**
+ * Takes players over into the group: each goes on its list, unless they are on it, and the servers
+ * that have them in a tier count them as the panel's, so the sync gives them the group's tier
+ * there and takes it off when they leave the group. Refused while the group is off: the next sync
+ * would take the tier they have now off every one of them.
+ */
+export async function importTiers(
+	env: Env,
+	req: Request,
+	actor: SessionUser,
+	org: OrgRow,
+	group: ListRow,
+	steamIdsIn: unknown
+): Promise<{ imported: number; skipped: number; sync: ListSyncSummary }> {
+	const picks = [
+		...new Set(
+			(Array.isArray(steamIdsIn) ? steamIdsIn : []).slice(0, IMPORT_MAX).map(requireSteamId)
+		)
+	];
+	if (!picks.length) throw new ApiError(400, 'Nothing to import.');
+	if (group.tier === null)
+		throw new ApiError(400, `${group.name} gives a reserved slot, not a tier of the join queue.`);
+	const now = new Date();
+	if (!isListOn(group, now))
+		throw new ApiError(
+			409,
+			`Switch ${group.name} on first: while it is off, its players have no tier anywhere.`,
+			'group_off'
+		);
+	const { candidates } = await tierCandidates(env, org, group, picks);
+	await env.db.transaction(async (tx) => {
+		if (!candidates.length) return;
+		await tx
+			.insert(listEntries)
+			.values(
+				candidates.map((c) => ({
+					id: newId(),
+					listId: group.id,
+					steamId: c.steamId,
+					addedBy: actor.id,
+					addedByName: actor.username
+				}))
+			)
+			// on the list already: the partial index of active entries (list_entries_active_uidx)
+			.onConflictDoNothing();
+		await tx
+			.insert(serverListState)
+			.values(
+				candidates.flatMap((c) =>
+					c.servers.map((s) => ({
+						serverId: s.serverId,
+						kind: 'queue' as const,
+						steamId: c.steamId,
+						sourceListId: group.id,
+						state: 'applied' as const,
+						attemptedAt: now,
+						updatedAt: now
+					}))
+				)
+			)
+			.onConflictDoNothing();
+		await touch(tx, group.id);
+	});
+	const imported = candidates.length;
+	if (imported)
+		await writeAudit(env, req, {
+			actor,
+			orgId: org.id,
+			category: 'org',
+			action: 'list.import',
+			target: `${imported} player${imported === 1 ? '' : 's'}`,
+			outcome: 'ok',
+			message: `${imported} player${imported === 1 ? '' : 's'} given a tier outside the panel taken into ${group.name}`,
+			detail: {
+				orgId: org.id,
+				org: org.name,
+				groupId: group.id,
+				group: group.name,
+				entries: candidates.map((c) => `queue:${c.steamId}`)
+			}
+		});
+	const sync = imported ? await gateway().syncOrg(env, org) : { servers: [] };
+	return { imported, skipped: picks.length - imported, sync };
+}
+
 // ---- a rule's group ------------------------------------------------------------------------------
 // A Seeding reward or a Bounty rule may give its slot in a group instead of the org's list or the
 // server's own (slot-scope.ts). The rule's settings hold the group's id and nothing else of it, and
@@ -690,8 +855,21 @@ export async function ruleSlotGroups(
 		id: g.id,
 		name: g.name,
 		on: isListOn(g, now),
-		here: here.has(g.id)
+		here: here.has(g.id),
+		tier: isTier(g.tier) ? g.tier : null
 	}));
+}
+
+/**
+ * The tier of the join queue a rule's reward is, when the group it goes in gives one; null for a
+ * reserved slot, wherever that goes. For the words a rule says of it.
+ */
+export async function rewardTier(
+	env: Env,
+	orgId: string,
+	to: { scope: string; groupId?: string }
+): Promise<number | null> {
+	return to.scope === 'group' ? ((await groupIn(env, orgId, to.groupId))?.tier ?? null) : null;
 }
 
 /** The org's servers with a rule that gives its slots in the group, by name. */

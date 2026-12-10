@@ -911,8 +911,9 @@ Beside its reserved-slot list an organisation can keep **groups**: more reserved
 kept on its own, for a clan, a team of streamers or an event, and switched on and off. A group has
 a name, its players (each with a note and an expiry, as on the org list), and the servers it is
 for: every server of the organisation (servers added later too) or the ones chosen. While it is
-**on**, its players get a slot on those servers as if they were on the org list; while **off**,
-the group has no effect on any server. A group is switched on until it is switched off, or for
+**on**, its players get a slot on those servers as if they were on the org list, or a tier of the
+join queue in its place ([Queue priority](#queue-priority)); while **off**, the group has no effect
+on any server. A group is switched on until it is switched off, or for
 some hours, or until a time, or set ahead to be on from one time until another (up to a year
 ahead); setting it again replaces the window it had. A window opens and closes by itself, picked
 up by each server's sync within the minute, and nothing is written when it does. A new group
@@ -926,7 +927,7 @@ laid out like the organisation's list, with its players, where they stand on its
 form to add one, under a bar that says whether it is on and where: **Switch off**, **Switch on…**
 or **Switch on now** (for a window set ahead), **Change…** (off, on until switched off, for 2
 hours to 7 days, until a time, or later from one time until another, in your local time),
-**Servers…**, **Rename** and **Remove**. While a group is off its players' servers read _group
+**Servers…**, **Gives…**, **Rename** and **Remove**. While a group is off its players' servers read _group
 off_. On a server's Reserved slots tab a group's slot reads _org_, followed by the group's name for
 those who may read its note.
 
@@ -945,6 +946,35 @@ holds them, their days still running, until it is switched on. A group a rule gi
 the rule is pointed somewhere else; the refusal names the server the rule is on. Each change is in
 the audit trail (`list.group.create`, `.update`, `.switch`, `.archive`, and `list.add` /
 `list.remove` / `list.update` naming the group) and reaches Discord webhooks that mirror bans.
+
+#### Queue priority
+
+From 0.3.3 the game's join queue has five tiers. When a server is full, players in tier 1 are let in
+first, then tiers 2 to 5, then everyone else, first come first served within a tier; players with a
+reserved slot still go ahead of them all. The game shows a waiting player their tier and their place.
+
+A group gives its players either a reserved slot or one of those tiers: **Its players get**, when the
+group is made, or **Gives…** on its bar later. Everything else about the group works the same, so
+"VIP" can be tier 1 on every server, "Supporters" tier 2 with a month's expiry, and "Seeders" tier 4
+filled by the Seeding reward. The strip of groups marks those that give a tier. A player in two such
+groups has the better tier; one with a reserved slot as well keeps both, and the slot decides while
+it lasts. When a group that is on is changed from slots to a tier, or to another tier, its servers
+take the one off and put the other on in the same sync. A rule that gives its reward in a group
+(Seeding reward, Bounty) gives what the group gives, and says so.
+
+A server's Reserved slots tab lists who has which tier on it, the best first, with a search by name
+or SteamID, where it comes from and until when. That is View, as who holds a slot is; which group it
+is shows to those who may read a slot's note.
+
+A player given a tier outside the panel (another tool, the file itself) is marked _local_ and left
+alone, whatever a group of theirs gives, as a slot placed outside the panel is. On a group that is
+on, the organisation's owners are offered those players under **Review and import**: the ones they
+pick go into the group and have its tier from then on.
+
+The game takes at most 10,000 players a server, those given outside the panel included; past that
+the better tiers go in first and the rest are marked failed, with the reason, until there is room. A
+server on an older build has no tiers: the group's players wait there, the page says _Queue priority
+needs game 0.3.3_, and they get theirs at the first sync after it updates.
 
 ### Automation (triggers)
 
@@ -1429,7 +1459,8 @@ Every event starts with `event`, `id` and `at`; `id` is unique per event (its na
 about) and stays the same on every attempt. `slot.scope` is `server` for a slot on that server's own
 list and `org` for one on every server of the organisation; for a rule that gives its slots in a
 [reserved-slot group](#reserved-slot-groups) it is `group`, and `slot.group` holds that group's
-`id` and `name`. **Send test** posts a `ping` event with
+`id` and `name`; where the group gives [queue priority](#queue-priority) and not a slot, `slot.tier` is
+its tier, 1 to 5. **Send test** posts a `ping` event with
 `event`, `id`, `at` and `org`.
 
 Every request carries `X-Warcon-Event`, `X-Warcon-Delivery` (the event's `id`) and
@@ -2011,16 +2042,17 @@ test: it reaches the server and answers its `status`, `capabilities` and join co
 
 Ban and reserve through the panel's lists rather than the `ban` and `reservedAdd` actions:
 
-| Route                                                                                                       | Needs                                                                                            |
-| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `POST /api/orgs/:orgId/lists/:kind/entries`                                                                 | _Org ban list_ (`kind` is `ban`) or _Org reserved slots_ (`reserve`), on a key over every server |
-| `PATCH` and `DELETE /api/orgs/:orgId/lists/:kind/entries/:steamId`                                          | the same                                                                                         |
-| `GET /api/orgs/:orgId/lists/:kind/entries`                                                                  | the same; `?includeRemoved=1` adds entries that were lifted                                      |
-| `GET /api/orgs/:orgId/lists`                                                                                | either list: the lists the key edits, their entry counts, the last sync on each server           |
-| `POST /api/orgs/:orgId/lists/sync`                                                                          | either list: push the lists to every server now                                                  |
-| `POST /api/servers/:id/lists/ban/entries`, `PATCH` and `DELETE /api/servers/:id/lists/ban/entries/:steamId` | _Bans_ on that server: the server's own ban list                                                 |
-| `POST /api/servers/:id/lists/reserve/entries`, `DELETE /api/servers/:id/lists/reserve/entries/:steamId`     | _Reserved slots_ on that server: the server's own slots                                          |
-| `GET /api/servers/:id/lists/state`                                                                          | View: every ban and slot on the server by SteamID, which list it comes from, why and until when  |
+| Route                                                                                                       | Needs                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `POST /api/orgs/:orgId/lists/:kind/entries`                                                                 | _Org ban list_ (`kind` is `ban`) or _Org reserved slots_ (`reserve`), on a key over every server                                                                                           |
+| `PATCH` and `DELETE /api/orgs/:orgId/lists/:kind/entries/:steamId`                                          | the same                                                                                                                                                                                   |
+| `GET /api/orgs/:orgId/lists/:kind/entries`                                                                  | the same; `?includeRemoved=1` adds entries that were lifted                                                                                                                                |
+| `GET /api/orgs/:orgId/lists`                                                                                | either list: the lists the key edits, their entry counts, the last sync on each server                                                                                                     |
+| `POST /api/orgs/:orgId/lists/sync`                                                                          | either list: push the lists to every server now                                                                                                                                            |
+| `POST /api/servers/:id/lists/ban/entries`, `PATCH` and `DELETE /api/servers/:id/lists/ban/entries/:steamId` | _Bans_ on that server: the server's own ban list                                                                                                                                           |
+| `POST /api/servers/:id/lists/reserve/entries`, `DELETE /api/servers/:id/lists/reserve/entries/:steamId`     | _Reserved slots_ on that server: the server's own slots                                                                                                                                    |
+| `GET /api/servers/:id/lists/state`                                                                          | View: every ban and slot on the server by SteamID, which list it comes from, why and until when                                                                                            |
+| `GET /api/servers/:id/lists/queue`                                                                          | View: who has which tier of the join queue, the best first, 100 at a time: `?q=` (a name or SteamID), `offset`, `limit` (500 at most); `counts` has the players of each tier, tier 1 first |
 
 An add takes `{"steamId": "…", "reason": "…", "expiresAt": "2026-10-01T00:00:00Z"}`. `reason`
 (the note, on a reserved slot) is up to 200 characters; `expiresAt` is at least ten seconds and at most
@@ -2033,15 +2065,16 @@ server, for an org list once per server under `sync.servers`.
 [Reserved-slot groups](#reserved-slot-groups) take the same _Org reserved slots_ on a key over every
 server; a key held to some servers cannot open them:
 
-| Route                                                                    | Does                                                                                                                                                    |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/orgs/:orgId/slot-groups`                                       | the groups: `id`, `name`, `on`, `onFrom`, `onUntil`, `everyServer`, `servers`, `entryCount`, `leaving` (slots a server keeps until its restart)         |
-| `POST /api/orgs/:orgId/slot-groups`                                      | a new group, off: `{"name": "Clan event", "servers": "every"}` or `"servers": ["<serverId>", …]`; a name the org has (in any case) is a 409 `duplicate` |
-| `PATCH /api/orgs/:orgId/slot-groups/:groupId`                            | `name`, `servers` or both                                                                                                                               |
-| `DELETE /api/orgs/:orgId/slot-groups/:groupId`                           | takes the group away: off for good, its entries and history kept; a 409 `in_use` while a rule gives its slots in it                                     |
-| `PUT /api/orgs/:orgId/slot-groups/:groupId/switch`                       | `{"on": false}`; `{"on": true}`, with `"until"` to end it then; `{"on": true, "from": …, "until": …}` for a window ahead                                |
-| `GET`, `POST /api/orgs/:orgId/slot-groups/:groupId/entries`              | its players, as the org list's entries (`?includeRemoved=1`), and an add as for the org list                                                            |
-| `PATCH`, `DELETE /api/orgs/:orgId/slot-groups/:groupId/entries/:steamId` | as for the org list                                                                                                                                     |
+| Route                                                                    | Does                                                                                                                                                                                                                                                                   |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/orgs/:orgId/slot-groups`                                       | the groups: `id`, `name`, `tier`, `on`, `onFrom`, `onUntil`, `everyServer`, `servers`, `entryCount`, `leaving` (slots a server keeps until its restart)                                                                                                                |
+| `POST /api/orgs/:orgId/slot-groups`                                      | a new group, off: `{"name": "Clan event", "servers": "every"}` or `"servers": ["<serverId>", …]`, and `"tier": 1` to 5 for one that gives [queue priority](#queue-priority) (null or left out: a reserved slot); a name the org has (in any case) is a 409 `duplicate` |
+| `PATCH /api/orgs/:orgId/slot-groups/:groupId`                            | `name`, `servers`, `tier`, or several of them                                                                                                                                                                                                                          |
+| `DELETE /api/orgs/:orgId/slot-groups/:groupId`                           | takes the group away: off for good, its entries and history kept; a 409 `in_use` while a rule gives its slots in it                                                                                                                                                    |
+| `PUT /api/orgs/:orgId/slot-groups/:groupId/switch`                       | `{"on": false}`; `{"on": true}`, with `"until"` to end it then; `{"on": true, "from": …, "until": …}` for a window ahead                                                                                                                                               |
+| `GET`, `POST /api/orgs/:orgId/slot-groups/:groupId/entries`              | its players, as the org list's entries (`?includeRemoved=1`), and an add as for the org list                                                                                                                                                                           |
+| `PATCH`, `DELETE /api/orgs/:orgId/slot-groups/:groupId/entries/:steamId` | as for the org list                                                                                                                                                                                                                                                    |
+| `GET`, `POST /api/orgs/:orgId/slot-groups/:groupId/import`               | players given a tier outside the panel on the group's servers, and `{"steamIds": […]}` to take them into the group; an owner's, in person                                                                                                                              |
 
 `GET /api/orgs/:orgId/lists` answers the groups as `groups` beside `lists`, which holds the
 organisation's default lists only. A group id that is not one of the organisation's groups not
@@ -2310,6 +2343,7 @@ src/lib/server/lists.ts        organisation ban and reserved-slot lists and each
 src/lib/server/lists-plan.ts / lists-sync.ts   what to add or remove on a server (pure) / the per-server sync run and API fan-out
 src/lib/server/actions.ts      every panel action -> capability + /v1 call(s)
 src/lib/server/config-edits.ts a change to a game's config document: the whole file up to 64 KB, past that only what changed
+src/lib/queue-doc.ts           the join queue's tiers as the config document holds them (pure, tested)
 src/lib/server/rcon-run.ts     /api/servers/:id/rcon/:action dispatcher with audit rows
 src/lib/server/announce.ts     an announcement: one broadcast on several of an org's servers, each checked and audited
 src/lib/server/rcon.ts         WardogsClient (Bearer auth, JSON/text calls, demo routing)
@@ -2396,9 +2430,11 @@ GET  /api/public/servers/:id   .../leaderboard (same query as above, page 20 at 
 GET  /api/orgs/:id/lists                                 the org lists the caller edits (kinds), with counts, and the caller's role on them; for ban list editors, the ban message and quick reasons
 GET/POST /api/orgs/:id/lists/:kind/entries {steamId,reason,expiresAt}   PATCH {reason,expiresAt} / DELETE .../entries/:steamId   (kind = ban | reserve, needing Org ban list or Org reserved slots; ?includeRemoved=1)
 POST /api/orgs/:id/lists/sync                            push the lists to every org server now
-GET/POST /api/orgs/:id/slot-groups {name,servers}        reserved-slot groups (Org reserved slots)   PATCH {name,servers} / DELETE (take away) .../slot-groups/:groupId
+GET/POST /api/orgs/:id/slot-groups {name,servers,tier}   reserved-slot groups (Org reserved slots)   PATCH {name,servers,tier} / DELETE (take away) .../slot-groups/:groupId
 PUT  /api/orgs/:id/slot-groups/:groupId/switch {on,from,until}   switch a group on or off, or set its window
 GET/POST /api/orgs/:id/slot-groups/:groupId/entries      a group's players   PATCH {reason,expiresAt} / DELETE .../entries/:steamId
+GET/POST /api/orgs/:id/slot-groups/:groupId/import {steamIds}   players given a tier outside the panel, to take into the group (owners)
+GET  /api/servers/:id/lists/queue?q=&offset=&limit=      who has which tier of the join queue (View)
 GET  /api/orgs/:id/lists/import                          server entries not on the org list   POST {entries:[{kind,steamId,reason}]} adopts them (owner)
 GET  /api/servers/:id/players/seen?q=&since=&flag=&sort=&dir=&offset=&limit=   everyone who has played on this server, by name, alias, kill-feed name or SteamID (View; 60 a minute)
 GET  /api/servers/:id/lists/state                        which bans / reserved slots here come from the org lists or this server's own   POST .../lists/sync

@@ -35,6 +35,7 @@ import { groupIn } from './slot-groups';
 import { slotScopeOf } from './slot-scope';
 import { MAX_CHAT } from '$lib/chat';
 import { DEFAULT_BAN_MESSAGE } from '$lib/ban-message';
+import { isTier } from '$lib/queue-doc';
 import type {
 	DossierAction,
 	DossierView,
@@ -647,6 +648,7 @@ async function seedProgress(
 		group: group
 			? {
 					name: group.name,
+					tier: isTier(group.tier) ? group.tier : null,
 					held: inGroup ? { until: inGroup.expiresAt?.toISOString() ?? null } : null
 				}
 			: null,

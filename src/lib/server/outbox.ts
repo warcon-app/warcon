@@ -667,8 +667,10 @@ interface SlotList {
 	scope: SlotScope;
 	/** "…already has a reserved slot <where>": the group is not named, its name is its editors' */
 	where: string;
-	/** a slot on it is a slot on this server now: always, but for a group off or not given to it */
+	/** what it gives counts on this server now: always, but for a group off or not given to it */
 	counts: boolean;
+	/** the tier of the join queue a group gives in place of a slot; null for a slot */
+	tier: number | null;
 	/** the group, for the organisation's own JSON webhooks */
 	group: { id: string; name: string } | null;
 }
@@ -693,6 +695,7 @@ async function slotListFor(
 			scope: 'group',
 			where: "in the rule's reserved-slot group",
 			counts: await groupReaches(env, group, server.id),
+			tier: group.tier,
 			group: { id: group.id, name: group.name }
 		};
 	}
@@ -702,9 +705,14 @@ async function slotListFor(
 		scope: slot.scope,
 		where: here ? `on ${server.name}` : `in ${org.name}`,
 		counts: true,
+		tier: null,
 		group: null
 	};
 }
+
+/** What a rule's list gives a player, as the outcome of a delivery words it. */
+const gift = (to: SlotList): string =>
+	to.tier === null ? 'a reserved slot' : `queue priority, tier ${to.tier},`;
 
 /**
  * A Seeding reward is a panel action, not a game request: the player goes on the server's own
@@ -744,16 +752,12 @@ async function deliverSeedReward(env: Env, row: OutboxRow): Promise<void> {
 			addedByName: `trigger: ${row.triggerName}`
 		});
 		// The next sync puts the slot on the server; remember it now so the rule does not grant
-		// it again before the next snapshot. (A group's slot that does not count here is no slot
-		// here: the rule passes over its holder by the group's own entries.)
-		if (to.counts) m?.reserved.add(p.steamId);
+		// it again before the next snapshot. (What a group gives is no slot here while it does not
+		// count here, and never when it is a tier of the join queue: the rule passes over its holder
+		// by the group's own entries.)
+		if (to.counts && to.tier === null) m?.reserved.add(p.steamId);
 		if (!added)
-			return await finish(
-				env,
-				row,
-				'skipped',
-				`${p.steamId} already has a reserved slot ${to.where}.`
-			);
+			return await finish(env, row, 'skipped', `${p.steamId} already has ${gift(to)} ${to.where}.`);
 		if (m && to.counts) {
 			m.syncAt = 0;
 			gateway().observeSoon(row.serverId, { lists: true });
@@ -771,6 +775,7 @@ async function deliverSeedReward(env: Env, row: OutboxRow): Promise<void> {
 						player: { steamId: p.steamId, name: p.name },
 						scope: to.scope,
 						group: to.group,
+						tier: to.tier,
 						expiresAt,
 						days: p.slotDays,
 						rule: { id: row.triggerId, name: row.triggerName },
@@ -786,7 +791,9 @@ async function deliverSeedReward(env: Env, row: OutboxRow): Promise<void> {
 			env,
 			row,
 			'delivered',
-			`Reserved a slot for ${p.name} until ${expiresAt.toISOString().slice(0, 10)}.`
+			to.tier === null
+				? `Reserved a slot for ${p.name} until ${expiresAt.toISOString().slice(0, 10)}.`
+				: `Gave ${p.name} ${gift(to)} until ${expiresAt.toISOString().slice(0, 10)}.`
 		);
 	} catch (err) {
 		if (err instanceof LostOwnership) return; // the lease sweep marks it unknown
@@ -842,12 +849,12 @@ async function deliverBountyReward(env: Env, row: OutboxRow): Promise<void> {
 				env,
 				row,
 				'skipped',
-				`${p.name} already holds a reserved slot ${to.where} that lasts as long or longer.`
+				`${p.name} already holds ${gift(to)} ${to.where} that lasts as long or longer.`
 			);
-		// The next sync puts the slot on the server; this server syncs at its next look. (A group's
-		// slot that does not count here is no slot here, and there is nothing for it to sync.)
+		// The next sync puts the slot on the server; this server syncs at its next look. (What a group
+		// gives that does not count here is nothing for it to sync; a tier of the queue is no slot.)
 		if (m && to.counts) {
-			m.reserved.add(p.steamId);
+			if (to.tier === null) m.reserved.add(p.steamId);
 			m.syncAt = 0;
 			gateway().observeSoon(row.serverId, { lists: true });
 		}
@@ -857,8 +864,10 @@ async function deliverBountyReward(env: Env, row: OutboxRow): Promise<void> {
 			row,
 			'delivered',
 			added
-				? `Reserved a slot for ${p.name} until ${until}.`
-				: `${p.name}'s reserved slot now lasts until ${until}.`
+				? to.tier === null
+					? `Reserved a slot for ${p.name} until ${until}.`
+					: `Gave ${p.name} ${gift(to)} until ${until}.`
+				: `${p.name}'s ${to.tier === null ? 'reserved slot' : 'queue priority'} now lasts until ${until}.`
 		);
 	} catch (err) {
 		if (err instanceof LostOwnership) return; // the lease sweep marks it unknown

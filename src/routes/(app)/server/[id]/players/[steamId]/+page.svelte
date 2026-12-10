@@ -272,11 +272,11 @@
 		// a slot in a group: whoever the group holds already is passed over too, on or off
 		if (r.group?.held)
 			return r.group.held.until
-				? `In ${r.group.name} until ${fmtTime(r.group.held.until)}, where the rule gives its slots. It passes over them until that lapses.`
-				: `In ${r.group.name}, where the rule gives its slots. It passes over them while they are.`;
+				? `In ${r.group.name} until ${fmtTime(r.group.held.until)}, where the rule puts its players. It passes over them until that lapses.`
+				: `In ${r.group.name}, where the rule puts its players. It passes over them while they are.`;
 		const left = r.minutes - Math.floor(r.seconds / 60);
 		if (left <= 0)
-			return `Earned: the slot goes to them the next time they are on ${here} while it is low${r.untilFull ? ', or as it fills' : ''}${r.scope === 'group' && !r.group ? ", unless the rule's reserved-slot group holds them already" : ''}.`;
+			return `Earned: ${r.group?.tier ? 'the queue priority' : 'the slot'} goes to them the next time they are on ${here} while it is low${r.untilFull ? ', or as it fills' : ''}${r.scope === 'group' && !r.group ? ", unless the rule's reserved-slot group holds them already" : ''}.`;
 		const where =
 			r.scope === 'server'
 				? `on ${here}`
@@ -285,7 +285,7 @@
 						? `in ${r.group.name}`
 						: 'in one of the reserved-slot groups'
 					: `on every server in ${data.server.orgName}`;
-		return `${left} min more earns a reserved slot ${where} for ${r.slotDays} day${r.slotDays === 1 ? '' : 's'}.`;
+		return `${left} min more earns ${r.group?.tier ? `queue priority (tier ${r.group.tier})` : 'a reserved slot'} ${where} for ${r.slotDays} day${r.slotDays === 1 ? '' : 's'}.`;
 	};
 </script>
 

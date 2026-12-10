@@ -128,6 +128,8 @@ const MATRIX: Record<string, Policy | typeof PER_LIST> = {
 	'POST api/orgs/[id]/slot-groups/[groupId]/entries': 'lists:reserve',
 	'PATCH api/orgs/[id]/slot-groups/[groupId]/entries/[steamId]': 'lists:reserve',
 	'DELETE api/orgs/[id]/slot-groups/[groupId]/entries/[steamId]': 'lists:reserve',
+	'GET api/orgs/[id]/slot-groups/[groupId]/import': 'listsOwner',
+	'POST api/orgs/[id]/slot-groups/[groupId]/import': 'listsOwner',
 
 	// a server: run by its org's owners
 	'GET api/servers': 'user',

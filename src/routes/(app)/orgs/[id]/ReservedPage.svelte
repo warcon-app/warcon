@@ -23,6 +23,7 @@
 	import Badge from '$lib/components/Badge.svelte';
 	import SteamName from '$lib/components/SteamName.svelte';
 	import ImportCandidates from './ImportCandidates.svelte';
+	import ImportTiers from './ImportTiers.svelte';
 	import ReserveTabs from './ReserveTabs.svelte';
 	import GroupBar from './GroupBar.svelte';
 	import SortHeader from '$lib/components/SortHeader.svelte';
@@ -456,6 +457,7 @@
 </div>
 
 {#if owner && !group}<ImportCandidates kind="reserve" {org} {owner} />{/if}
+{#if owner && group?.tier && group.on}<ImportTiers {org} {group} />{/if}
 
 <div class="panel">
 	<div class="mb-3 flex flex-wrap items-center gap-2">

@@ -385,7 +385,9 @@ is said where it was.
   Routes `POST /v1/queue-tiers`, `POST /v1/queue-tiers/remove`, `DELETE /v1/queue-tiers/{steamId}` and
   `DELETE /v1/queue-tiers` (all of them). A full list is some 600 KB, far past the 64 KB a request may
   be, so a document that carries a long one can no longer be written whole: the next change to it goes
-  by `PATCH`. Warcon has nothing for tiers yet.
+  by `PATCH`. Warcon writes the setting through the document (`src/lib/queue-doc.ts`, `setTiers` in
+  `src/lib/server/lists-sync.ts`) and uses none of the routes; no live server has been seen to take one
+  yet.
 - **Sign-in lockout**: failed sign-ins are counted per source address, and over
   `auth.maxAttemptsPerMinute` every route but `/v1/health` answers 429 `auth_locked_out` for
   `auth.cooldownSeconds`, the right password included.
