@@ -84,7 +84,7 @@
 	}
 	// CL-516586 on: the feed is a list of endpoints in the RCON block that RCON cannot write, so
 	// the host pastes the lines into the file.
-	let eventFeed = $derived(usesEventFeed(doc?.sections));
+	let eventFeed = $derived(usesEventFeed(doc?.sections, data.features.feed));
 	let feedLines = $derived(
 		feed?.token ? eventFeedLines(feed.url, feed.token, data.server.name) : ''
 	);

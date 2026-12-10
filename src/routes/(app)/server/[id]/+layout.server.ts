@@ -35,7 +35,8 @@ export const load: LayoutServerLoad = async ({ params, locals }) => {
 		rotationSave: true,
 		liveSettings: true,
 		serverId: false,
-		chat: false
+		chat: false,
+		feed: false
 	};
 	let reachable = true;
 	let problem = '';

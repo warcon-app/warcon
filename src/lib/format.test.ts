@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
 	andList,
+	experiencesOn,
 	expLabel,
 	expSetLabel,
 	factionColor,
@@ -194,6 +195,67 @@ describe('game modes and modifiers', () => {
 		).toBe('King of the Hill + Infantry Only + Limited Gear');
 		// on its own it is no game mode, and is not called one
 		expect(expSetLabel(NO_CATALOG, ['KOTH_LimitedGear'])).toBe('Limited Gear');
+	});
+});
+
+describe('the game modes and modifiers of a map, from the server’s whole list', () => {
+	// what a live Season 3 server lists for every map together
+	const ALL = [
+		'Detroit_KOTH_01',
+		'KOTH_InfantryOnly',
+		'Madrid_KOTH_01',
+		'Bakurani_KOTH_02',
+		'KOTH_Hardcore',
+		'Moscow_KOTH_01',
+		'LimitedGear',
+		'KOTH_LimitedGear'
+	].map((id) => ({ id }));
+	const ids = (map: string | null | undefined, list = ALL) =>
+		experiencesOn(map, list).map((e) => e.id);
+	const MODS = ['KOTH_InfantryOnly', 'KOTH_Hardcore', 'LimitedGear', 'KOTH_LimitedGear'];
+
+	test('a map has its own game mode, by its id or its name, and every modifier', () => {
+		const modes = {
+			Kavkazi: 'Bakurani_KOTH_02',
+			Europe: 'Madrid_KOTH_01',
+			NorthAmerica: 'Detroit_KOTH_01',
+			Russia: 'Moscow_KOTH_01'
+		};
+		for (const [map, mode] of Object.entries(modes))
+			for (const name of [map, map.toLowerCase(), mapName(map)]) {
+				expect(ids(name).filter((id) => !isMod(id))).toEqual([mode]);
+				expect(ids(name).filter(isMod)).toEqual(MODS);
+			}
+	});
+
+	test('its own modes come first, so a picker starts on one of them', () => {
+		const list = [{ id: 'Tokyo_KOTH_01' }, { id: 'Bakurani_KOTH_01' }, { id: 'Bakurani_KOTH_02' }];
+		expect(ids('Kavkazi', list)).toEqual(['Bakurani_KOTH_01', 'Bakurani_KOTH_02', 'Tokyo_KOTH_01']);
+		// a mode named for no map the panel knows is offered on each rather than hidden
+		expect(ids('Europe', [...list, { id: 'Madrid_KOTH_01' }])).toEqual([
+			'Madrid_KOTH_01',
+			'Tokyo_KOTH_01'
+		]);
+	});
+
+	test('a map the panel has not heard of is offered the modes of no other map', () => {
+		expect(ids('Asia', [...ALL, { id: 'Tokyo_KOTH_01' }]).filter((id) => !isMod(id))).toEqual([
+			'Tokyo_KOTH_01'
+		]);
+	});
+
+	test('a list with no mode for the map is given whole, never without a game mode', () => {
+		expect(ids('Asia')).toEqual(ALL.map((e) => e.id));
+		expect(ids('Russia', [{ id: 'Madrid_KOTH_01' }, { id: 'KOTH_Hardcore' }])).toEqual([
+			'Madrid_KOTH_01',
+			'KOTH_Hardcore'
+		]);
+		expect(ids('Russia', [])).toEqual([]);
+	});
+
+	test('a map named like one of Object’s own members is a map like any other', () => {
+		for (const odd of ['constructor', '__proto__', 'toString', '', null, undefined])
+			expect(ids(odd)).toEqual(ALL.map((e) => e.id));
 	});
 });
 

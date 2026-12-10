@@ -86,7 +86,7 @@ export interface Catalog {
 export interface Features {
 	changeTeam: boolean;
 	configDocument: boolean;
-	/** POST/DELETE /v1/reserved-slots */
+	/** POST/DELETE /v1/reserved-slots for one SteamID; not the list-taking routes of 0.3.3 on */
 	reservedSlots: boolean;
 	/** POST /v1/rotation/entries and .../move: add, remove, move, set next map */
 	rotationEdit: boolean;
@@ -98,6 +98,8 @@ export interface Features {
 	serverId: boolean;
 	/** GET /v1/chat and GET, POST /v1/chat/terms: the in-game chat and its terms (Season 3) */
 	chat: boolean;
+	/** GET /v1/feed: the game's report on its kill feed (Season 2 on) */
+	feed: boolean;
 }
 
 export interface FactionScore {

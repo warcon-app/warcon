@@ -148,6 +148,37 @@ export function modifierChoices<T extends { id: string }>(items: T[], has: strin
 	return [...one.values()];
 }
 /**
+ * What the id of a map's game modes starts with, by the map's id in lower case: `Madrid_KOTH_01` is
+ * Europe's. No answer of the game's says so; the official console carries the same table.
+ */
+const MODE_PREFIXES: Record<string, string> = table({
+	kavkazi: 'bakurani_',
+	europe: 'madrid_',
+	northamerica: 'detroit_',
+	russia: 'moscow_'
+});
+/**
+ * The game modes and modifiers of a server's whole list that go with a map, for a build that has no
+ * list per map (since 0.3.3): the map's own modes first, as a picker starts on the first, then
+ * everything but the modes named for another map, so one the panel has not heard of is offered
+ * rather than hidden. A list with no game mode left for the map is given whole.
+ */
+export function experiencesOn<T extends { id: string }>(
+	map: string | null | undefined,
+	all: T[]
+): T[] {
+	const own = mapId(map ?? '').toLowerCase();
+	const named = (e: T, prefix: string | undefined) =>
+		!!prefix && e.id.toLowerCase().startsWith(prefix);
+	const others = Object.keys(MODE_PREFIXES).filter((m) => m !== own);
+	const ours = all.filter((e) => named(e, MODE_PREFIXES[own]));
+	const rest = all.filter(
+		(e) => !ours.includes(e) && !others.some((m) => named(e, MODE_PREFIXES[m]))
+	);
+	const kept = [...ours, ...rest];
+	return kept.some((e) => !isMod(e.id)) ? kept : all;
+}
+/**
  * Whether a rotation entry's experiences name no game mode for a modifier that needs one. The
  * season's notes say so of Limited Gear ("an entry with only KOTH_LimitedGear has no game mode"
  * and starts no match). Whether Infantry Only or Hardcore alone is the same is not known (the
