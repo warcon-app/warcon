@@ -411,8 +411,8 @@
 			{:else}
 				On this server only; a slot with an expiry is withdrawn by the panel when the time comes.
 				{#if viaConfig}
-					This build has no live reserved-slot routes, so the panel writes the slot to
-					+DefaultReservedPlayerIds in its config document, taken up at the next restart.
+					The panel writes the slot to +DefaultReservedPlayerIds in the server's config document,
+					which the game takes up at its next restart.
 				{/if}
 				{#if listState?.canEditOrgSlots}To reserve a slot on every server, use the organisation
 					list.{/if}

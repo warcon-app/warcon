@@ -464,15 +464,12 @@
 			</span>
 		</div>
 		{#if d.result.capabilities?.raw}
-			{@const { routes: _routes, ...rest } = d.result.capabilities.raw}
-			{#if Object.keys(rest).length}
-				<pre
-					class="mt-2 max-h-40 overflow-auto rounded-card border border-black bg-ink-950 p-3 font-mono text-[12px] leading-relaxed">{JSON.stringify(
-						rest,
-						null,
-						2
-					)}</pre>
-			{/if}
+			<pre
+				class="mt-2 max-h-40 overflow-auto rounded-card border border-black bg-ink-950 p-3 font-mono text-[12px] leading-relaxed">{JSON.stringify(
+					d.result.capabilities.raw,
+					null,
+					2
+				)}</pre>
 		{/if}
 		{#if d.result.capabilities?.routes.length}
 			<details class="mt-2">
