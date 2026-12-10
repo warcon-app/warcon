@@ -2,7 +2,8 @@
 	// The organisation's reserved-slot list, laid out like a server's Reserved slots tab: how many
 	// hold a slot and who is playing right now, where the list stands on each server, the form to
 	// hand out a slot everywhere, and the roster itself. With `group`, the same for one of its
-	// reserved-slot groups, on the servers the group is for, under the group's own controls.
+	// reserved-slot groups, on the servers the group is for, under the group's own controls; what its
+	// players get there is a slot, or a tier of the join queue.
 	import { untrack } from 'svelte';
 	import { invalidateAll } from '$app/navigation';
 	import { api, errorMessage } from '$lib/api';
@@ -10,7 +11,14 @@
 	import { fmtTime } from '$lib/format';
 	import { toast } from '$lib/toast.svelte';
 	import { confirmDialog } from '$lib/confirm.svelte';
-	import { describeSync, EXPIRY_OPTIONS, expiryIso, STATE_TEXT, STATE_TONE } from '$lib/lists';
+	import {
+		describeSync,
+		EXPIRY_OPTIONS,
+		expiryIso,
+		STATE_TEXT,
+		STATE_TONE,
+		tierTurn
+	} from '$lib/lists';
 	import { isSteamId, steamProfiles, type SteamProfile } from '$lib/steam-profiles';
 	import Badge from '$lib/components/Badge.svelte';
 	import SteamName from '$lib/components/SteamName.svelte';
@@ -190,7 +198,7 @@
 			toast(
 				group
 					? groupOff
-						? `Added ${steamId} to ${group.name}. They get the slot when it is switched on.`
+						? `Added ${steamId} to ${group.name}. They get what it gives when it is switched on.`
 						: describeSync(res.sync, `Added ${steamId} to ${group.name}.`)
 					: describeSync(res.sync, `Reserved a slot for ${steamId}.`),
 				'ok',
@@ -298,8 +306,14 @@
 		</div>
 		{#if group}
 			<p class="note">
-				While {group.name} is on, everyone here skips the join queue on {where}. Off, the group has
-				no effect on any server.
+				{#if group.tier}
+					While {group.name} is on, everyone here is in tier {group.tier} of the join queue on {where}:
+					when a server is full they are {tierTurn(group.tier)}, behind reserved slots and ahead of
+					everyone without a tier.
+				{:else}
+					While {group.name} is on, everyone here skips the join queue on {where}.
+				{/if}
+				Off, the group has no effect on any server.
 			</p>
 		{:else}
 			<div class="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-[13px]">
@@ -411,8 +425,9 @@
 		</form>
 		<p class="note">
 			{#if group}
-				While the group is on, a player added here gets the slot at once; while it is off, when it
-				is next switched on. A player with an expiry leaves the group when the time comes.
+				While the group is on, a player added here gets {group.tier ? 'the tier' : 'the slot'} at once;
+				while it is off, when it is next switched on. A player with an expiry leaves the group when the
+				time comes. {group.tier ? 'A player in two groups has the better tier.' : ''}
 			{:else}
 				Handed out on every server in {org.name}, now and when one is added later. A slot with an
 				expiry is withdrawn by the panel when the time comes. To reserve a slot on one server only,
@@ -605,7 +620,9 @@
 		<div class="callout mb-0">
 			<b>Nobody is in {group.name} yet.</b>
 			<span class="block text-mist-400"
-				>Add players above. They skip the queue on {where} while the group is on.</span
+				>Add players above. They {group.tier
+					? `get queue priority, tier ${group.tier},`
+					: 'skip the queue'} on {where} while the group is on.</span
 			>
 		</div>
 	{:else}

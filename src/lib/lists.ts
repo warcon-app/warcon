@@ -1,5 +1,6 @@
 // Browser-side helpers for the organisation ban and reserved-slot lists.
 import type { Tone } from './components/Badge.svelte';
+import type { Tier } from './queue-doc';
 import type { ListEntryState, ListKind, ListSyncSummary, SlotGroupView } from './types';
 
 export const KIND_TITLE: Record<ListKind, string> = { ban: 'Ban list', reserve: 'Reserved slots' };
@@ -58,6 +59,20 @@ export function localInput(iso: string | null): string {
 	const d = new Date(iso);
 	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
+
+/** What a reserved-slot group gives its players, in a sentence. */
+export const groupGives = (tier: Tier | null): string =>
+	tier === null ? 'a reserved slot' : `queue priority, tier ${tier}`;
+
+/** When a full server lets a tier of its join queue in. */
+export const tierTurn = (tier: Tier): string =>
+	({
+		1: 'let in first',
+		2: 'let in after tier 1',
+		3: 'let in after tiers 1 and 2',
+		4: 'let in after tiers 1 to 3',
+		5: 'let in after the other tiers'
+	})[tier];
 
 /** What a reserved-slot group's state reads as, and how it is shown. */
 export function groupState(

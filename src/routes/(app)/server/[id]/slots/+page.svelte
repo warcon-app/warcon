@@ -2,7 +2,8 @@
 	// Who holds a reserved slot on this server: the roster as the game server holds it, with what
 	// the organisation's list and this server's own list contribute marked out, who is playing
 	// right now, and the controls to hand out or withdraw a slot here. A slot reserved here goes
-	// on the server's own list, so the panel applies it and lifts it at its expiry.
+	// on the server's own list, so the panel applies it and lifts it at its expiry. Under it, who has
+	// which tier of the join queue.
 	import { untrack } from 'svelte';
 	import { invalidateAll } from '$app/navigation';
 	import { api, rconGet, rconPost, errorMessage } from '$lib/api';
@@ -17,6 +18,7 @@
 	import { TableSort, matches } from '$lib/table.svelte';
 	import { isSteamId, steamProfiles, type SteamProfile } from '$lib/steam-profiles';
 	import { describeSync, EXPIRY_OPTIONS, expiryIso, STATE_TONE } from '$lib/lists';
+	import QueuePriority from './QueuePriority.svelte';
 	import type { ListSyncServer, ServerListsState } from '$lib/types';
 	import type { PageProps } from './$types';
 
@@ -49,6 +51,7 @@
 	let busy = $state(false);
 	/** who is on the server right now, by SteamID, with the name they are playing under */
 	let online = $state<Record<string, string>>({});
+	let queue = $state<QueuePriority>();
 	/** Steam personas for slot holders the panel has not seen play, where a key is configured */
 	let steam = $state<Record<string, SteamProfile | null>>({});
 	/** the persona for the id being typed into the reserve form: undefined while unknown */
@@ -213,7 +216,7 @@
 				`/api/servers/${encodeURIComponent(id)}/lists/sync`
 			);
 			toast(describeSync({ servers: [res.sync] }, 'Sync ran.'), 'ok', 8000);
-			await refreshAll();
+			await Promise.all([refreshAll(), queue?.load()]);
 		} catch (err) {
 			toast(errorMessage(err), 'err');
 		} finally {
@@ -294,8 +297,9 @@
 			<div class="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-[13px]">
 				<span
 					><span class="text-mist-400">Player slots</span>
-					<b>{publicSlots ?? '—'}</b> public + <b>{heldSlots}</b> reserved{#if publicSlots !== null}
-						= {publicSlots + heldSlots}{/if}</span
+					<b>{publicSlots ?? '—'}</b> public + <b>{heldSlots}</b> reserved{publicSlots !== null
+						? ` = ${publicSlots + heldSlots}`
+						: ''}</span
 				>
 			</div>
 		{/if}
@@ -547,9 +551,8 @@
 			<Badge tone="ok">org</Badge> and <Badge tone="accent">member</Badge> slots come from the organisation
 			and are handed back if withdrawn here; <Badge tone="ok">here</Badge> slots were reserved on this
 			server through the panel, which lifts them at their expiry; <Badge>local</Badge> slots were added
-			outside the panel and it leaves them alone.{#if viaConfig}
-				A slot the running server has yet to take up or let go is marked until it restarts; from
-				0.3.3 the game does both at once.{/if}
+			outside the panel and it leaves them alone. {#if viaConfig}A slot the running server has yet
+				to take up or let go is marked until it restarts; from 0.3.3 the game does both at once.{/if}
 		</p>
 	{:else}
 		<div class="callout mb-0">
@@ -562,3 +565,11 @@
 		</div>
 	{/if}
 </div>
+
+<QueuePriority
+	bind:this={queue}
+	serverId={id}
+	takes={data.features.queueTiers}
+	groupsHref={listState?.canEditOrgSlots ? `${orgPath}/reserved` : null}
+	{online}
+/>

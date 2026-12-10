@@ -1,7 +1,8 @@
 <script lang="ts">
 	// The reserved-slot lists of an organisation as a strip: its own list, then each group with
-	// whether it is on, set for later or off, and a way to make another.
-	import { groupState } from '$lib/lists';
+	// whether it is on, set for later or off and the queue tier it gives, if it gives one, and a way
+	// to make another.
+	import { groupGives, groupState } from '$lib/lists';
 	import GroupDialog from './GroupDialog.svelte';
 	import type { OrgListsView } from '$lib/types';
 
@@ -41,7 +42,7 @@
 				? 'text-mist-400'
 				: ''}"
 			aria-current={current === g.id ? 'page' : undefined}
-			title="{g.name}: {s.text}"
+			title="{g.name}: {s.text}, gives {groupGives(g.tier)}"
 		>
 			{#if s.kind === 'on'}
 				<span class="size-[7px] rounded-full bg-ok" aria-label="on"></span>
@@ -59,6 +60,7 @@
 				></span>
 			{/if}
 			{g.name} <span class="text-mist-400 tabular">{g.entryCount}</span>
+			{#if g.tier}<span class="caps text-[10px] text-accent">Tier {g.tier}</span>{/if}
 		</a>
 	{/each}
 	<button type="button" class="btn btn-sm shrink-0 btn-ghost" onclick={() => (making = true)}
