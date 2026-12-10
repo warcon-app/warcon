@@ -1304,10 +1304,13 @@ at that moment. Kills are history and are
 never pruned (a TimescaleDB hypertable with compression where the extension is installed). The
 demo server feeds itself once its feed is turned on.
 
-The 0.3.3 build of the game (CL-548173) sends kills under scrambled field names, which Warcon knows
-for that build. Should an update scramble them otherwise, its kills are skipped rather than guessed
-at, and the log says so once an hour for each server, with the fields' names and no player's:
-`sends kills that cannot be read`.
+The 0.3.3 build of the game (CL-548173) sends some fields under scrambled names: a kill's and a
+match result's, and in the answers of the server itself players' ping, the factions' colours, the
+rotation entries it will not play and when the game banned someone. Warcon knows them for that
+build. Should an update scramble them otherwise they are taken as missing rather than guessed at: a
+kill, or a result without its scores, is skipped, and the High ping kick sees no ping. The log then
+says so (`renamed fields`), with the fields' names and no player's: once an hour for a server, for
+ten servers at most.
 
 The feed identifies its server by the token alone (the body's `serverId` changes with every
 reboot), so each server has its own. The token is stored encrypted, like the RCON password, and
@@ -2294,6 +2297,7 @@ src/lib/server/actions.ts      every panel action -> capability + /v1 call(s)
 src/lib/server/rcon-run.ts     /api/servers/:id/rcon/:action dispatcher with audit rows
 src/lib/server/announce.ts     an announcement: one broadcast on several of an org's servers, each checked and audited
 src/lib/server/rcon.ts         WardogsClient (Bearer auth, JSON/text calls, demo routing)
+src/lib/server/renamed.ts      the fields a build of the game sends under scrambled names, and the log line for ones not known
 src/lib/server/transport.ts    fetch to the game server
 src/lib/server/poller.ts       the worker's scheduler: tiers, phases, concurrency budget, roster, housekeeping, stats
 src/lib/server/poller-schedule.ts  the scheduler's maths (phase per server, next due, budget) — pure

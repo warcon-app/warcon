@@ -113,7 +113,7 @@ describe.skipIf(!hasTestDb)('kill feed ingest', () => {
 		for (const id of ids) expect(await stored(w.server.id, id)).toBe(1);
 	});
 
-	// Build CL-548173 (0.3.3) scrambles the names of a kill's own fields (feed-core.ts has them).
+	// Build CL-548173 (0.3.3) scrambles the names of a kill's own fields (renamed.ts has them).
 	const scrambled = (eventId: string, prefix = '_aaaa') => ({
 		eventId,
 		type: 'killed',
