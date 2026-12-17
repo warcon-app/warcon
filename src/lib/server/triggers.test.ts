@@ -778,6 +778,14 @@ describe('restartNoticeStage', () => {
 		expect(again.stage).toBe('due');
 		expect(again.state.dueAt).toBe(start + 24.3 * H);
 	});
+	test('repeats stop once the window is overdue, and an overdue window sends nothing', () => {
+		const c = { ...cfg, repeatMinutes: 15 };
+		const first = restartNoticeStage(c, null, at(24))!;
+		expect(restartNoticeStage(c, first.state, at(26.9))!.stage).toBe('due');
+		expect(restartNoticeStage(c, first.state, at(27))).toBeNull();
+		expect(restartNoticeStage(c, first.state, at(40))).toBeNull();
+		expect(restartNoticeStage(c, null, at(30))).toBeNull();
+	});
 	test('a new game start resets the cycle', () => {
 		const old = { startedAt: start - 40 * H, leadAt: 1, dueAt: 2 };
 		expect(restartNoticeStage(cfg, old, at(23.7))!.stage).toBe('lead');

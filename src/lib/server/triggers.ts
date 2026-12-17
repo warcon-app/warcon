@@ -224,8 +224,10 @@ import {
 	describeRestartSchedule,
 	fmtUptime,
 	restartScheduleOf,
+	RESTART_OVERDUE_MS,
 	restartWindow,
-	type RestartSchedule
+	type RestartSchedule,
+	type RestartWindow
 } from '$lib/uptime';
 import {
 	ROTATION_SHUFFLE,
@@ -3058,6 +3060,10 @@ async function matchStartBefore(env: Env, serverId: string, from: Date): Promise
 const restartsNote = (s: RestartSchedule): string =>
 	s.kind === 'daily' ? `Restarts ${describeRestartSchedule(s)}. ` : '';
 
+/** A window open for hours (RestartWindow.overdue), as the dry runs tell it. */
+const overdueNote = (w: RestartWindow, now: number): string =>
+	`the restart window opened ${fmtUptime(now - w.dueAt)} ago and the server is still up, so it does not restart at that time (see Game restart on the Settings tab)`;
+
 /** Replays the last 24 hours of this server's history against a rule. Touches nobody. */
 export async function dryRun(
 	env: Env,
@@ -4013,7 +4019,7 @@ export async function dryRun(
 			push(w.due ? to : new Date(w.dueAt), 'shuffle in the last round, for after the restart');
 			const restart = schedule.kind === 'daily' ? 'the daily restart' : 'the 24-hour restart';
 			result.notes.push(
-				`${restartsNote(schedule)}Up ${fmtUptime(w.upMs)}; ${w.due ? `${restart} comes when this round ends` : `${restart} is due in ${fmtUptime(w.untilDueMs ?? 0)}`}. A restart that comes first (a set restart time, a crash, one from the host's panel) is followed by a shuffle once the server is back.`
+				`${restartsNote(schedule)}Up ${fmtUptime(w.upMs)}; ${w.overdue ? overdueNote(w, to.getTime()) : w.due ? `${restart} comes when this round ends` : `${restart} is due in ${fmtUptime(w.untilDueMs ?? 0)}`}. A restart that comes first (a set restart time, a crash, one from the host's panel) is followed by a shuffle once the server is back.`
 			);
 		}
 		result.notes.push(
@@ -4059,7 +4065,7 @@ export async function dryRun(
 			`${w.due ? 'already ' : ''}broadcast: ${renderTemplate(c.message, { ...v, minutes: 0 }, MAX_CHAT)}`
 		);
 		result.notes.push(
-			`${restartsNote(schedule)}Up ${fmtUptime(w.upMs)}; the restart window ${w.due ? 'is open: the game restarts when this round ends' : `opens in ${fmtUptime(w.untilDueMs ?? 0)}`}. Times shown are the coming cycle, not a replay; each stage goes once per game start${c.repeatMinutes ? `, the main message again every ${c.repeatMinutes} min while the window stays open` : ''}, and only with at least ${c.minPlayers} on.`
+			`${restartsNote(schedule)}Up ${fmtUptime(w.upMs)}; ${w.overdue ? overdueNote(w, to.getTime()) : `the restart window ${w.due ? 'is open: the game restarts when this round ends' : `opens in ${fmtUptime(w.untilDueMs ?? 0)}`}`}. Times shown are the coming cycle, not a replay; each stage goes once per game start${c.repeatMinutes ? `, the main message again every ${c.repeatMinutes} min while the window stays open, for ${fmtUptime(RESTART_OVERDUE_MS)} at most` : ''}, and only with at least ${c.minPlayers} on.`
 		);
 		return result;
 	}

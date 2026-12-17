@@ -387,6 +387,13 @@ describe('uptime', () => {
 			`Up since <t:${ts('2026-09-12T11:30:00Z')}:R> · 🔁 Restarts after this round`
 		);
 	});
+	test('an overdue window drops the note: the server does not restart then', () => {
+		// 27 hours up: the 24-hour window opened three hours ago
+		const e = buildStatusEmbed(opts, server, live({ startedAt: '2026-09-12T09:00:00Z' }));
+		expect(e.fields?.at(-1)?.value.split('\n')[0]).toBe(
+			`Up since <t:${ts('2026-09-12T09:00:00Z')}:R>`
+		);
+	});
 	test("a daily time says so from that time UTC: an owner's own, else the config in effect", () => {
 		// 11:30 UTC is half an hour before opts.now, 23 hours into this start
 		const started = '2026-09-12T13:00:00Z';

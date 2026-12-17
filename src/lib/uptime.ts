@@ -1,8 +1,10 @@
 // How long the game process has been up, and where that sits against the server's next restart.
 // WARDOGS does not restart on the mark: the restart happens when the round in progress ends. So
 // once the time passes the server is "restarting after this round", and before it there is a
-// window that opens in so many minutes. The worker derives `startedAt` from `uptimeSeconds` on
-// GET /v1/health; the header, the status cards and the rules read this.
+// window that opens in so many minutes. A window that stays open for hours is no long round but a
+// server that does not restart when Warcon expects: that is "overdue", and nothing claims "after
+// this round" any more. The worker derives `startedAt` from `uptimeSeconds` on GET /v1/health;
+// the header, the status cards and the rules read this.
 //
 // When the restart comes, in order (restartScheduleOf):
 // - an owner's own time, set on the Settings tab: daily at HH:MM UTC (`servers.restart_schedule`);
@@ -88,6 +90,11 @@ export interface RestartWindow {
 	upMs: number;
 	/** the time has passed: the server restarts when the current round ends */
 	due: boolean;
+	/**
+	 * due for RESTART_OVERDUE_MS or more and still up: the server does not restart at the time
+	 * reckoned with, so the round in progress is not what it waits for
+	 */
+	overdue: boolean;
 	/** milliseconds until the time; null when due */
 	untilDueMs: number | null;
 	/** when the window opens for this game start (ms since the epoch) */
@@ -96,6 +103,16 @@ export interface RestartWindow {
 
 /** Shown as "restart window in …" once the threshold is this close. */
 export const RESTART_SOON_MS = 60 * 60_000;
+
+/**
+ * How long a window may stay open before the round in progress no longer explains a server that
+ * is still up. A WARDOGS round runs well under an hour and the restart waits for one at most, so
+ * past this the server does not restart at the time reckoned with: a daily time typed in local
+ * time where the panel takes UTC (a server that restarts at 04:00 UTC while the panel expects
+ * 05:00 opens the window an hour after each restart, and "after this round" stood for 23 hours a
+ * day), a host that restarts at an hour of its own, a clock change since the time was set.
+ */
+export const RESTART_OVERDUE_MS = 3 * 3600_000;
 
 /** null when the start time is unknown; no schedule is the game's default. */
 export function restartWindow(
@@ -112,8 +129,8 @@ export function restartWindow(
 		s.kind === 'daily' ? nextUtcAt(started, s.time) : started + RESTART_AFTER_HOURS * 3600_000;
 	const untilDueMs = dueAt - now;
 	return untilDueMs <= 0
-		? { upMs, due: true, untilDueMs: null, dueAt }
-		: { upMs, due: false, untilDueMs, dueAt };
+		? { upMs, due: true, overdue: -untilDueMs >= RESTART_OVERDUE_MS, untilDueMs: null, dueAt }
+		: { upMs, due: false, overdue: false, untilDueMs, dueAt };
 }
 
 /** "3d 2h", "9h 12m", "12m", "<1m": the two largest units that are non-zero, minutes at least. */

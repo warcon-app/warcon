@@ -63,6 +63,15 @@
 	}
 	/** "9 h 30 m" */
 	const span = (ms: number) => fmtUptime(ms).replace(/(\d)([a-z])/g, '$1 $2');
+	let startedAt = $derived(ident.startedAt ? Date.parse(ident.startedAt) : NaN);
+	/** "05:00" in the viewer's own time, today: the time picker takes UTC, people think in theirs */
+	function localOf(hhmm: string): string {
+		const [hh, mm] = hhmm.split(':').map(Number);
+		const d = new Date(now);
+		return LOCAL_TIME.format(
+			new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), hh, mm))
+		);
+	}
 
 	// The form follows the saved time, and only when that changes: another panel's save reloads
 	// the page data, which must not throw away an edit here.
@@ -132,10 +141,23 @@
 					>
 				{/if}
 			</div>
-			{#if next?.due}
+			{#if next?.overdue}
+				<div class="text-warn">
+					The restart window opened {when(next.dueAt)}, and {span(now - next.dueAt)} later the server
+					is still up: it does not restart at this time.
+					{#if data.server.manager}
+						If your host restarts it at a set time of its own, set the restart time yourself below,
+						in UTC.{/if}
+				</div>
+			{:else if next?.due}
 				<div>The restart window is open: the server restarts when this round ends.</div>
 			{:else if next}
 				<div>Next restart window: {when(next.dueAt)}, in {span(next.untilDueMs ?? 0)}.</div>
+			{/if}
+			{#if Number.isFinite(startedAt)}
+				<div class="text-[#9a9aa2]">
+					Last started {when(startedAt)}, up {span(now - startedAt)}.
+				</div>
 			{/if}
 			{#if pending !== undefined}
 				<div class="text-accent">
@@ -183,7 +205,11 @@
 					/>
 					<span>UTC</span>
 				</div>
-				<p class="pl-6 text-[12.5px] text-mist-400">Used instead of the server's own setting.</p>
+				<p class="pl-6 text-[12.5px] text-mist-400">
+					Used instead of the server's own setting.
+					{#if /^\d\d:\d\d$/.test(time)}
+						{time} UTC is {localOf(time)} your time today.{/if}
+				</p>
 			{/if}
 			<div class="flex flex-wrap items-center gap-2">
 				<button

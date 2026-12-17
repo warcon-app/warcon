@@ -87,6 +87,12 @@
 					now
 				)
 	);
+	// A window open for hours: the server does not restart at the time the panel reckons with.
+	let overdueHint = $derived(
+		restart?.overdue
+			? `The restart window opened ${fmtUptime(now - restart.dueAt)} ago and the server is still up, so it does not restart at the time the panel expects. ${data.server.manager ? 'Game restart on the Settings tab shows when it last started; give the time it really restarts there, in UTC.' : 'An owner can give the time it really restarts under Game restart on the Settings tab.'}`
+			: undefined
+	);
 	let slowed = $derived(!!throttled[data.server.id]);
 
 	// On phones the tab row scrolls sideways; keep the active tab in view after navigating.
@@ -192,8 +198,15 @@
 							(restart.untilDueMs !== null && restart.untilDueMs <= RESTART_SOON_MS)
 								? 'text-warn'
 								: 'text-mist-100'}"
+							title={restart.overdue ? overdueHint : undefined}
 						>
-							{restart.due ? 'after this round' : `in ${fmtUptime(restart.untilDueMs ?? 0)}`}
+							{#if restart.overdue && data.server.manager}
+								<a class="link" href="{base}/settings">overdue</a>
+							{:else if restart.overdue}
+								overdue
+							{:else}
+								{restart.due ? 'after this round' : `in ${fmtUptime(restart.untilDueMs ?? 0)}`}
+							{/if}
 						</dd>
 					</div>
 				{/if}

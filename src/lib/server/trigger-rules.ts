@@ -679,7 +679,9 @@ export interface RestartNoticeStage {
 /**
  * Which broadcast a restart notice sends now, if any. The heads-up goes once per game start when
  * the window is `leadMinutes` away or less; the main message once the window is open, and again
- * every `repeatMinutes` when set. A start time the rule has not seen resets both.
+ * every `repeatMinutes` when set, until the window is overdue: a server still up hours after it
+ * opened does not restart then, and the players are not told so every few minutes all day. A
+ * start time the rule has not seen resets both.
  */
 const SAME_START_MS = 60_000;
 
@@ -703,6 +705,7 @@ export function restartNoticeStage(
 		prev && Math.abs(prev.startedAt - input.startedAt) <= SAME_START_MS
 			? { ...prev }
 			: { startedAt: input.startedAt };
+	if (w.overdue) return null;
 	if (w.due) {
 		const again =
 			cfg.repeatMinutes > 0 && input.now - (state.dueAt ?? 0) >= cfg.repeatMinutes * 60_000;

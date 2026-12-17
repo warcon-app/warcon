@@ -5,6 +5,7 @@ import {
 	fmtUptime,
 	nextUtcAt,
 	readManualRestart,
+	RESTART_OVERDUE_MS,
 	restartScheduleOf,
 	restartTimeFromConfig,
 	restartWindow
@@ -39,6 +40,14 @@ describe('restartWindow', () => {
 	test('a start time in the future (clock skew) reads as just started', () => {
 		expect(restartWindow(new Date(T0 + 5000).toISOString(), null, T0)!.upMs).toBe(0);
 	});
+	test('a window open for three hours with the server still up is overdue', () => {
+		expect(restartWindow(ago(21), null, T0)!.overdue).toBe(false);
+		expect(restartWindow(ago(26.9), null, T0)!.overdue).toBe(false);
+		const w = restartWindow(ago(27), null, T0)!;
+		expect(w.due).toBe(true);
+		expect(w.overdue).toBe(true);
+		expect(RESTART_OVERDUE_MS).toBe(3 * H);
+	});
 });
 
 describe('restartWindow on a daily time', () => {
@@ -59,6 +68,16 @@ describe('restartWindow on a daily time', () => {
 		const w = restartWindow('2026-10-10T07:58:00Z', daily('08:00'), at('2026-10-10T08:01:00Z'))!;
 		expect(w.dueAt).toBe(at('2026-10-10T08:00:00Z'));
 		expect(w.due).toBe(true);
+	});
+	test('a time just after the restart the host really makes is overdue for most of the day', () => {
+		// the host restarts at 5am CET (04:00 UTC); the panel was given 05:00 UTC
+		const started = '2026-12-17T04:20:00Z';
+		const w = (iso: string) => restartWindow(started, daily('05:00'), at(iso))!;
+		expect(w('2026-12-17T04:50:00Z').due).toBe(false);
+		expect(w('2026-12-17T05:10:00Z')).toMatchObject({ due: true, overdue: false });
+		expect(w('2026-12-17T07:59:00Z').overdue).toBe(false);
+		expect(w('2026-12-17T08:00:00Z').overdue).toBe(true);
+		expect(w('2026-12-17T18:54:00Z')).toMatchObject({ due: true, overdue: true });
 	});
 	test('midnight, and a start on the minute waits for the next day', () => {
 		expect(nextUtcAt(at('2026-10-10T23:59:00Z'), '00:00')).toBe(at('2026-10-11T00:00:00Z'));

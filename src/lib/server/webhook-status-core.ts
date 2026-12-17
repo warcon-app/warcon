@@ -334,10 +334,11 @@ function buildBody(opts: StatusOptions, server: StatusServer, live: LiveView | n
 		: '';
 	const observedAt = live.observedAt;
 	// Discord renders "9 hours ago" itself, so the uptime line needs no edit to stay right; the
-	// restart note flips once, when the threshold passes.
+	// restart note comes when the threshold passes and goes again once the window is overdue, when
+	// the server plainly does not restart then and "after this round" would stand all day.
 	const restart = restartWindow(live.startedAt, scheduleFor(server, live), opts.now);
 	const upLine = restart
-		? `Up since ${relative(live.startedAt!)}${restart.due ? ' · 🔁 Restarts after this round' : ''}\n`
+		? `Up since ${relative(live.startedAt!)}${restart.due && !restart.overdue ? ' · 🔁 Restarts after this round' : ''}\n`
 		: '';
 	const stamp = (prefix = '') => ({
 		name: '\u200b',
